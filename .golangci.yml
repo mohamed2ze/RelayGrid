@@ -1,0 +1,20 @@
+version: "2"
+run:
+  timeout: 3m
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - gosec
+    - misspell
+  settings:
+    gosec:
+      excludes:
+        - G115 # Bounded integer conversions validated before cast in control/dlq layers.
+  exclusions:
+    paths:
+      - internal/db
+      - internal/gen

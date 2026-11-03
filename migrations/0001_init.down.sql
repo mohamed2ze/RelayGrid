@@ -1,0 +1,7 @@
+DROP TABLE IF EXISTS delivery_attempts;
+DROP TABLE IF EXISTS deliveries;
+DROP TABLE IF EXISTS outbox_records;
+DROP TABLE IF EXISTS events;
+DROP TABLE IF EXISTS endpoints;
+DROP TABLE IF EXISTS api_keys;
+DROP TABLE IF EXISTS tenants;
