@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package relay.v1;
+
+option go_package = "github.com/mohamed2ze/RelayGrid/internal/gen/relay/v1;relayv1";
+
+service IngestService {
+  rpc PublishEvent(PublishEventRequest) returns (PublishEventResponse);
+}
+
+message PublishEventRequest {
+  string idempotency_key = 1;
+  string event_type = 2;
+  bytes payload_json = 3;
+}
+
+message PublishEventResponse {
+  string event_id = 1;
+  string idempotency_key = 2;
+  string status = 3;
+  bool deduplicated = 4;
+  string created_at = 5;
+}
