@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-and-web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+        with:
+          version: 12.26.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install, check, test, and build Operator Console
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm lint
+          pnpm test
+          pnpm build
+          pnpm audit --audit-level=high
+
+      - name: Run Go vet and golangci-lint
+        run: |
+          go vet ./...
+          go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.5.0 run ./...
+
+      - name: Run Go unit and Testcontainers integration tests with race detector and coverage ratchet
+        run: |
+          go test -race -coverpkg=./internal/... -coverprofile=coverage.unit.out ./internal/... ./cmd/...
+          go test -race -tags=integration -v -timeout=5m -coverpkg=./internal/... -coverprofile=coverage.int.out ./tests/integration/...
+          { head -n 1 coverage.unit.out; tail -n +2 coverage.unit.out; tail -n +2 coverage.int.out; } | grep -v -E 'internal/db/|internal/gen/' > coverage.out
+          COV=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%","",$3); print $3}')
+          echo "Total non-generated Go coverage: ${COV}%"
+          awk -v c="$COV" 'BEGIN { if (c + 0 < 80.0) { printf("Coverage %.2f%% is below 80%% gate\n", c); exit 1 } }'
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+
+      - name: Validate Compose config
+        run: docker compose config --quiet
+
+      - name: Run Playwright E2E console tests
+        working-directory: web
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          pnpm test:e2e
+
+  security-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+
+      - name: OSV-Scanner dependency scan
+        uses: google/osv-scanner-action@fdde4934242abe4019a075c117e8a772aa41ba63 # v2.8.1
+        with:
+          scan-args: --recursive .
