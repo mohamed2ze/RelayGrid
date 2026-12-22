@@ -25,7 +25,7 @@ make demo-up           # boots Postgres, NATS, Redis, OTel, Prometheus, Jaeger, 
 make demo-burst        # publishes 50 order.paid events
 ```
 
-Open the embedded Operator Console at `http://127.0.0.1:8080` (authenticate with `RELAY_ADMIN_TOKEN` or a scoped `rg_live_...` key), Jaeger at `http://127.0.0.1:16686`, and Prometheus at `http://127.0.0.1:9095`.
+Open the embedded Operator Console at `http://127.0.0.1:8081` (host port 8080 is remapped to 8081 in `compose.override.yaml` because another local project uses 8080; authenticate with `RELAY_ADMIN_TOKEN` or a scoped `rg_live_...` key), Jaeger at `http://127.0.0.1:16686`, and Prometheus at `http://127.0.0.1:9095`.
 
 ### Common Commands
 

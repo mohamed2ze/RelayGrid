@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BASE_URL="${RELAYGRID_URL:-http://127.0.0.1:8080}"
+BASE_URL="${RELAYGRID_URL:-http://127.0.0.1:8081}"
 ADMIN_TOKEN="${RELAY_ADMIN_TOKEN:-dev-admin-token-change-me-0123456}"
 MOCK_SINK_URL="${MOCK_SINK_URL:-http://mock-sink:9090/webhook}"
 MOCK_CONTROL_URL="${MOCK_SINK_CONTROL_URL:-http://127.0.0.1:9090}"

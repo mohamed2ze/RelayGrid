@@ -12,10 +12,10 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/v1': 'http://localhost:8080',
-      '/healthz': 'http://localhost:8080',
-      '/readyz': 'http://localhost:8080',
-      '/metrics': 'http://localhost:8080',
+      '/v1': 'http://localhost:8081',
+      '/healthz': 'http://localhost:8081',
+      '/readyz': 'http://localhost:8081',
+      '/metrics': 'http://localhost:8081',
     },
   },
   test: {

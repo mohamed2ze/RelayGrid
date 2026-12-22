@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BASE_URL="${RELAYGRID_URL:-http://127.0.0.1:8080}"
+BASE_URL="${RELAYGRID_URL:-http://127.0.0.1:8081}"
 COUNT="${COUNT:-50}"
 ADMIN_TOKEN="${RELAY_ADMIN_TOKEN:-dev-admin-token-change-me-0123456}"
 INGEST_KEY="${RELAYGRID_INGEST_KEY:-}"

@@ -36,7 +36,7 @@
 ## 3. Turnkey 3-Minute Portfolio Demo Script
 
 1. **Boot (`make demo-up`):** Starts Postgres 17, NATS JetStream, Redis 7, `relay-api`, 2x `relay-worker`, `mock-sink`, OTel Collector, Prometheus, and Jaeger; seeds tenant `acme-shop` + 2 endpoints pointing to `mock-sink`.
-2. **Act 1 — Live Happy Path (45 s):** Run `make demo-burst` (publishes 50 `order.paid` events). Open Console at `http://localhost:8080` and watch SSE Live Tail stream `ACCEPTED -> DELIVERED` with verified HMAC badges and latency metrics.
+2. **Act 1 — Live Happy Path (45 s):** Run `make demo-burst` (publishes 50 `order.paid` events). Open Console at `http://localhost:8081` and watch SSE Live Tail stream `ACCEPTED -> DELIVERED` with verified HMAC badges and latency metrics.
 3. **Act 2 — Chaos & Crash Resilience (75 s):** Toggle `mock-sink` to `503 Failing` in the Console Chaos panel and publish 30 events. Watch 5 consecutive failures trip the shared Redis **Circuit Breaker to `OPEN`**, protecting the sink while exhausted deliveries route to **DLQ**. Mid-burst, run `docker kill relaygrid-worker-1` and show `relay-worker-2` absorbing redeliveries without drops.
 4. **Act 3 — Recovery & Trace Waterfall (60 s):** Switch `mock-sink` back to `200 Healthy`, click **Replay DLQ**, watch all 30 deliveries drain to `DELIVERED`, and open a `trace_id` in Jaeger (`http://localhost:16686`) displaying the unbroken span chain: `POST /v1/events -> OutboxRelay -> NATS JetStream -> Worker -> MockSink`.
 
@@ -52,4 +52,4 @@
 - **Requires Docker / external patch:**
   - `tests/integration` (`testcontainers-go`), `docker compose up --build --wait`, `k6` load/chaos benchmark, and Trivy/OSV container scans could not run because Docker Desktop daemon was inactive on this host.
   - `govulncheck` reported `golang.org/x/net` (patched to `v0.64.0`) and stdlib advisories in host `go1.26.8` (fixed in `go1.26.12`; `Dockerfile` and CI use `golang:1.26-alpine` / `setup-go` for patched builds without mutating host Go).
-  - Live-stack Playwright E2E (`E2E_BASE_URL=http://127.0.0.1:8080`) requires Compose running; default E2E uses `PLAYWRIGHT_EXECUTABLE_PATH` when reusing a cached Chromium binary.
+  - Live-stack Playwright E2E (`E2E_BASE_URL=http://127.0.0.1:8081`) requires Compose running; default E2E uses `PLAYWRIGHT_EXECUTABLE_PATH` when reusing a cached Chromium binary.
