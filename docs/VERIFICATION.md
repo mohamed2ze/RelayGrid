@@ -39,3 +39,17 @@
 2. **Act 1 — Live Happy Path (45 s):** Run `make demo-burst` (publishes 50 `order.paid` events). Open Console at `http://localhost:8080` and watch SSE Live Tail stream `ACCEPTED -> DELIVERED` with verified HMAC badges and latency metrics.
 3. **Act 2 — Chaos & Crash Resilience (75 s):** Toggle `mock-sink` to `503 Failing` in the Console Chaos panel and publish 30 events. Watch 5 consecutive failures trip the shared Redis **Circuit Breaker to `OPEN`**, protecting the sink while exhausted deliveries route to **DLQ**. Mid-burst, run `docker kill relaygrid-worker-1` and show `relay-worker-2` absorbing redeliveries without drops.
 4. **Act 3 — Recovery & Trace Waterfall (60 s):** Switch `mock-sink` back to `200 Healthy`, click **Replay DLQ**, watch all 30 deliveries drain to `DELIVERED`, and open a `trace_id` in Jaeger (`http://localhost:16686`) displaying the unbroken span chain: `POST /v1/events -> OutboxRelay -> NATS JetStream -> Worker -> MockSink`.
+
+## 4. Verification Status Snapshot (2026-12-22)
+
+- **Passed locally:**
+  - `go build ./...`, `go vet ./...`, `bin/{relay-api,relay-worker,relayctl,mock-sink}` builds
+  - `golangci-lint v2.5.0` (`0 issues`, including `gosec`)
+  - `go test -race ./internal/... ./cmd/...` (all 17 unit-tested packages pass; non-generated statement coverage `29.6%` unit-only, excluding DB/NATS/Redis integration paths)
+  - `go test -tags=integration -c ./tests/integration` (compiles cleanly)
+  - `pnpm --dir web typecheck`, `lint`, `test` (`vitest 5.1.2`, 2/2 passed), `test:e2e` (Playwright stubbed-API E2E against cached Chromium, 1/1 passed with 0 console errors), `build`, `audit --audit-level=high` (`0` high/critical vulnerabilities)
+  - `docker compose config --quiet`
+- **Requires Docker / external patch:**
+  - `tests/integration` (`testcontainers-go`), `docker compose up --build --wait`, `k6` load/chaos benchmark, and Trivy/OSV container scans could not run because Docker Desktop daemon was inactive on this host.
+  - `govulncheck` reported `golang.org/x/net` (patched to `v0.64.0`) and stdlib advisories in host `go1.26.8` (fixed in `go1.26.12`; `Dockerfile` and CI use `golang:1.26-alpine` / `setup-go` for patched builds without mutating host Go).
+  - Live-stack Playwright E2E (`E2E_BASE_URL=http://127.0.0.1:8080`) requires Compose running; default E2E uses `PLAYWRIGHT_EXECUTABLE_PATH` when reusing a cached Chromium binary.

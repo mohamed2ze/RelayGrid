@@ -1,8 +1,8 @@
 # RelayGrid
 
-> **Status:** Documentation-only handoff (awaiting implementation authorization). No source code, database, or containers have been created yet.
+> **Status:** Implemented across Slices 1–6 (Go API/gRPC/Worker/Relay/CLI/Mock-Sink, PostgreSQL 17 migrations + `sqlc`, NATS JetStream, Redis Lua token bucket & circuit breaker, OTel/Prometheus/Jaeger Compose stack, embedded React 19 Operator Console, CI security workflow). Static checks, unit `-race` tests, `golangci-lint` (0 issues), web build/typecheck/lint/Vitest/Playwright E2E/`pnpm audit`, binary builds, and `docker compose config` passed locally. **Pending local Docker Desktop runtime:** live `testcontainers-go` integration suite, `docker compose up --build --wait`, `k6` load/chaos benchmark, and Trivy/OSV image scans (Docker Desktop daemon was inactive on this host during verification).
 
-**RelayGrid** is a standalone, multi-tenant **Transactional Outbox Relay & Reliable Webhook Delivery Engine** designed in **Go 1.24+**, **PostgreSQL 17**, **NATS JetStream**, **Redis 7**, **OpenTelemetry / Prometheus / Jaeger**, and an embedded **TypeScript + React 19** Operator Console.
+**RelayGrid** is a standalone, multi-tenant **Transactional Outbox Relay & Reliable Webhook Delivery Engine** designed in **Go 1.26** (`go.mod` targets `go 1.26.0`), **PostgreSQL 17**, **NATS JetStream**, **Redis 7**, **OpenTelemetry / Prometheus / Jaeger**, and an embedded **TypeScript + React 19** Operator Console.
 
 ## Why This Project Exists
 
@@ -15,7 +15,31 @@ Across this workspace, existing applications prove polyglot monolith design, sin
 
 `RelayGrid` closes all four gaps as an independent platform without modifying any existing repository.
 
-## Reading Order for the Implementing Agent
+## Quick Start (Local Development & Demo)
+
+Prerequisites: Go `1.26+`, Node.js `22+`, `pnpm 12+`, Docker with Compose v2+ (`docker compose`).
+
+```bash
+cp .env.example .env   # replace placeholders with openssl rand -base64 32 values
+make demo-up           # boots Postgres, NATS, Redis, OTel, Prometheus, Jaeger, API, 2x workers, mock-sink + seeds acme-shop
+make demo-burst        # publishes 50 order.paid events
+```
+
+Open the embedded Operator Console at `http://127.0.0.1:8080` (authenticate with `RELAY_ADMIN_TOKEN` or a scoped `rg_live_...` key), Jaeger at `http://127.0.0.1:16686`, and Prometheus at `http://127.0.0.1:9095`.
+
+### Common Commands
+
+```bash
+make generate          # regenerate sqlc DB layer and buf gRPC protobuf stubs
+make build             # build web/dist + bin/{relay-api,relay-worker,relayctl,mock-sink}
+make test              # run unit tests with -race and statement coverage
+make test-integration  # run testcontainers-go suite (requires Docker daemon)
+make lint              # go vet, golangci-lint (incl. gosec), web typecheck & eslint
+make vuln              # govulncheck + pnpm audit --audit-level=high
+make demo-down         # stop local Compose stack
+```
+
+## Documentation Index
 
 1. [AGENTS.md](AGENTS.md) — Authority, scope boundaries, non-negotiable rules, and workflow.
 2. [docs/README.md](docs/README.md) — Documentation index and source-of-truth map.
