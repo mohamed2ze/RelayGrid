@@ -31,6 +31,13 @@ type Tab = 'live' | 'endpoints' | 'dlq' | 'chaos';
 const TOKEN_STORAGE_KEY = 'relaygrid_operator_token';
 const JAEGER_BASE = 'http://localhost:16686/trace/';
 
+const SECTION_META: Record<Tab, { detail: string }> = {
+  live: { detail: 'Real-time delivery stream and recent attempts' },
+  endpoints: { detail: 'Webhook destinations, rate limits, and breaker state' },
+  dlq: { detail: 'Terminal failures available for inspection and replay' },
+  chaos: { detail: 'Failure simulation for local and staging receivers' },
+};
+
 export function App() {
   const [token, setToken] = useState<string>(() => sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? '');
   const [tokenDraft, setTokenDraft] = useState<string>(token);
@@ -264,636 +271,700 @@ export function App() {
 
   if (!token || !authed) {
     return (
-      <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-6">
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-8 shadow-2xl shadow-black/50 backdrop-blur">
-          <div className="mb-6 flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/30">
-              <Activity className="h-5 w-5" />
-            </div>
+      <main className="login-page">
+        <div className="login-card">
+          <div className="login-brand">
+            <span className="brand-mark" aria-hidden="true">
+              <Activity size={16} strokeWidth={2} />
+            </span>
             <div>
-              <h1 className="text-xl font-semibold tracking-tight text-white">RelayGrid Console</h1>
-              <p className="text-xs text-slate-400">Transactional Outbox & Webhook Control Plane</p>
+              <h1 className="login-title">RelayGrid Console</h1>
+              <p className="login-sub">Operator access</p>
             </div>
           </div>
 
-          <form onSubmit={handleSignIn} className="space-y-4">
-            <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">Operator Token or API Key</span>
-              <div className="relative">
-                <KeyRound className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-500" />
+          <form onSubmit={handleSignIn} className="form-stack">
+            <label className="field">
+              <span className="field-label">Operator token or API key</span>
+              <div className="input-with-icon">
+                <KeyRound size={14} />
                 <input
                   type="password"
                   value={tokenDraft}
                   onChange={(e) => setTokenDraft(e.target.value)}
                   placeholder="RELAY_ADMIN_TOKEN or rg_live_..."
                   autoComplete="off"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pr-3 pl-9 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 focus:outline-none"
+                  className="input"
                 />
               </div>
             </label>
             {authError && (
-              <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+              <p role="alert" className="form-error">
                 {authError}
               </p>
             )}
-            <button
-              type="submit"
-              className="w-full rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 focus:ring-2 focus:ring-emerald-400/50 focus:outline-none"
-            >
+            <button type="submit" className="btn btn-primary btn-block">
               Connect to Console
             </button>
           </form>
-          <p className="mt-4 text-[11px] leading-relaxed text-slate-500">
-            Stored in <code className="font-mono text-slate-400">sessionStorage</code> only. Sent via{' '}
-            <code className="font-mono text-slate-400">Authorization: Bearer</code> headers including SSE streams.
+          <p className="login-foot">
+            Stored in <code>sessionStorage</code> for this browser tab only. Sent as{' '}
+            <code>Authorization: Bearer</code> headers, including SSE streams.
           </p>
         </div>
       </main>
     );
   }
 
+  const navItems: Array<{ id: Tab; label: string; icon: typeof Activity; group: string }> = [
+    { id: 'live', label: 'Live Tail', icon: Activity, group: 'Monitor' },
+    { id: 'dlq', label: `DLQ (${stats.dlq})`, icon: RotateCcw, group: 'Monitor' },
+    { id: 'endpoints', label: 'Endpoints & Circuits', icon: ShieldCheck, group: 'Configure' },
+    { id: 'chaos', label: 'Chaos Mock Sink', icon: Flame, group: 'Configure' },
+  ];
+
   return (
-    <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
-      {/* Header */}
-      <header className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-slate-800/80 pb-5">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/30">
-            <Activity className="h-5 w-5" />
-          </div>
-          <div>
-            <h1 className="text-lg font-semibold tracking-tight text-white">RelayGrid Operator Console</h1>
-            <p className="text-xs text-slate-400">
-              {tenants.length > 0 ? `${tenants.length} tenant(s)` : 'Tenant-scoped session'} · {endpoints.length} endpoint(s)
-            </p>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2.5">
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${
-              sseState === 'connected'
-                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                : sseState === 'reconnecting'
-                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
-                  : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
-            }`}
-          >
-            <span className={`h-2 w-2 rounded-full ${sseState === 'connected' ? 'bg-emerald-400' : sseState === 'reconnecting' ? 'bg-amber-400' : 'bg-rose-400'}`} />
-            SSE {sseState}
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true">
+            <Activity size={16} strokeWidth={2} />
           </span>
-          {stats.redis_degraded && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-300">
-              <AlertTriangle className="h-3.5 w-3.5" /> Redis Degraded
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={() => void loadAll(token)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800"
-          >
-            <RefreshCw className="h-3.5 w-3.5" /> Refresh
-          </button>
-          <button
-            type="button"
-            onClick={handleSignOut}
-            className="rounded-lg border border-slate-800 px-3 py-1.5 text-xs text-slate-400 transition hover:border-slate-700 hover:text-slate-200"
-          >
-            Disconnect
-          </button>
-        </div>
-      </header>
-
-      {/* Banners */}
-      {notice && (
-        <div role="status" className="mb-4 flex items-center justify-between rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
-          <span className="inline-flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-400" /> {notice}</span>
-          <button type="button" onClick={() => setNotice('')} aria-label="Dismiss notice"><X className="h-3.5 w-3.5" /></button>
-        </div>
-      )}
-      {errorMsg && (
-        <div role="alert" className="mb-4 flex items-center justify-between rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
-          <span className="inline-flex items-center gap-2"><AlertTriangle className="h-4 w-4 text-rose-400" /> {errorMsg}</span>
-          <button type="button" onClick={() => setErrorMsg('')} aria-label="Dismiss error"><X className="h-3.5 w-3.5" /></button>
-        </div>
-      )}
-
-      {/* KPI Strip */}
-      <section aria-label="Key metrics" className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-        <KpiCard label="Delivered" value={stats.delivered} tone="emerald" />
-        <KpiCard label="Pending" value={stats.pending} tone="sky" />
-        <KpiCard label="Retrying" value={stats.retry_scheduled} tone="amber" />
-        <KpiCard label="DLQ" value={stats.dlq} tone="rose" />
-        <KpiCard label="Outbox Lag" value={stats.outbox_unpublished} tone="slate" />
-        <KpiCard label="Open Circuits" value={openCircuits} tone={openCircuits > 0 ? 'rose' : 'emerald'} />
-      </section>
-
-      {/* Navigation Tabs */}
-      <nav aria-label="Console views" className="mb-5 flex flex-wrap gap-2">
-        {(
-          [
-            ['live', 'Live Tail', Activity],
-            ['endpoints', 'Endpoints & Circuits', ShieldCheck],
-            ['dlq', `DLQ (${stats.dlq})`, RotateCcw],
-            ['chaos', 'Chaos Mock Sink', Flame],
-          ] as const
-        ).map(([id, label, Icon]) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => setTab(id)}
-            className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-medium transition ${
-              tab === id
-                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
-                : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
-            }`}
-          >
-            <Icon className="h-3.5 w-3.5" />
-            {label}
-          </button>
-        ))}
-      </nav>
-
-      {/* Tab Content */}
-      {tab === 'live' && (
-        <section className="grid gap-5 lg:grid-cols-5">
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 lg:col-span-2">
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-white">Real-Time SSE Stream</h2>
-              <span className="text-[11px] text-slate-500">{liveEvents.length} events</span>
-            </div>
-            {liveEvents.length === 0 ? (
-              <p className="rounded-lg border border-dashed border-slate-800 px-3 py-8 text-center text-xs text-slate-500">
-                Waiting for <code className="font-mono">delivery_update</code> frames over SSE…
-              </p>
-            ) : (
-              <ul className="max-h-[480px] space-y-2 overflow-y-auto pr-1">
-                {liveEvents.map((ev, idx) => (
-                  <li
-                    key={`${ev.delivery_id}-${ev.ts}-${idx}`}
-                    className="rounded-lg border border-slate-800/80 bg-slate-950/70 p-2.5 text-xs"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <StatusBadge status={ev.status} />
-                      <span className="font-mono text-[10px] text-slate-500">{formatTime(ev.ts)}</span>
-                    </div>
-                    <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-300">
-                      <span className="font-mono">{ev.event_type}</span>
-                      <span className="font-mono text-slate-400">
-                        {ev.http_status ? `HTTP ${ev.http_status}` : ev.outcome ?? '—'} · {ev.latency_ms}ms
-                      </span>
-                    </div>
-                    {ev.trace_id && (
-                      <a
-                        href={`${JAEGER_BASE}${ev.trace_id}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="mt-1 inline-flex items-center gap-1 font-mono text-[10px] text-sky-400 hover:underline"
-                      >
-                        trace {shortId(ev.trace_id)} <ExternalLink className="h-2.5 w-2.5" />
-                      </a>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
+          <div>
+            <div className="brand-name">RelayGrid</div>
+            <div className="brand-sub">Control plane</div>
           </div>
+        </div>
 
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 lg:col-span-3">
-            <h2 className="mb-3 text-sm font-semibold text-white">Recent Deliveries</h2>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
-                  <tr>
-                    <th className="py-2 pr-3">Status</th>
-                    <th className="py-2 pr-3">Event Type</th>
-                    <th className="py-2 pr-3">Endpoint</th>
-                    <th className="py-2 pr-3">Tries</th>
-                    <th className="py-2">Updated</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {deliveries.map((d) => (
-                    <tr
-                      key={d.id}
-                      onClick={() => void handleInspectDelivery(d.id)}
-                      className="cursor-pointer transition hover:bg-slate-800/40"
-                    >
-                      <td className="py-2.5 pr-3"><StatusBadge status={d.status} /></td>
-                      <td className="py-2.5 pr-3 font-mono text-slate-200">{d.event_type}</td>
-                      <td className="max-w-[180px] truncate py-2.5 pr-3 text-slate-400">{d.endpoint_url}</td>
-                      <td className="py-2.5 pr-3 font-mono text-slate-300">{d.attempt_count}</td>
-                      <td className="py-2.5 font-mono text-slate-500">{formatTime(d.updated_at)}</td>
-                    </tr>
-                  ))}
-                  {deliveries.length === 0 && (
-                    <tr>
-                      <td colSpan={5} className="py-8 text-center text-slate-500">
-                        No deliveries recorded yet.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {tab === 'endpoints' && (
-        <section className="grid gap-5 lg:grid-cols-3">
-          <form onSubmit={handleCreateEndpoint} className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
-              <Plus className="h-4 w-4 text-emerald-400" /> Register Endpoint
-            </h2>
-            {tenants.length > 0 && (
-              <label className="block space-y-1 text-xs">
-                <span className="text-slate-400">Tenant</span>
-                <select
-                  value={epTenantId}
-                  onChange={(e) => setEpTenantId(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-slate-100"
-                >
-                  {tenants.map((t) => (
-                    <option key={t.id} value={t.id}>{t.name}</option>
-                  ))}
-                </select>
-              </label>
-            )}
-            <label className="block space-y-1 text-xs">
-              <span className="text-slate-400">Webhook URL</span>
-              <input
-                required
-                type="url"
-                value={epUrl}
-                onChange={(e) => setEpUrl(e.target.value)}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 font-mono text-slate-100"
-              />
-            </label>
-            <label className="block space-y-1 text-xs">
-              <span className="text-slate-400">Event Patterns (comma-separated)</span>
-              <input
-                required
-                value={epEvents}
-                onChange={(e) => setEpEvents(e.target.value)}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 font-mono text-slate-100"
-              />
-            </label>
-            <div className="grid grid-cols-3 gap-2">
-              <label className="block space-y-1 text-xs">
-                <span className="text-slate-400">Max RPS</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={1000}
-                  value={epRps}
-                  onChange={(e) => setEpRps(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-slate-100"
-                />
-              </label>
-              <label className="block space-y-1 text-xs">
-                <span className="text-slate-400">Conc</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={50}
-                  value={epConc}
-                  onChange={(e) => setEpConc(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-slate-100"
-                />
-              </label>
-              <label className="block space-y-1 text-xs">
-                <span className="text-slate-400">Retries</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={10}
-                  value={epAttempts}
-                  onChange={(e) => setEpAttempts(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-slate-100"
-                />
-              </label>
-            </div>
-            <button
-              type="submit"
-              className="w-full rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400"
-            >
-              Create Endpoint
-            </button>
-            {newEndpointSecret && (
-              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
-                <p className="font-semibold">One-time signing secret (save now):</p>
-                <code className="mt-1 block break-all font-mono text-[11px] text-amber-100">{newEndpointSecret}</code>
-              </div>
-            )}
-          </form>
-
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 lg:col-span-2">
-            <h2 className="mb-3 text-sm font-semibold text-white">Endpoints & Distributed Circuit State</h2>
-            <div className="space-y-3">
-              {endpoints.map((ep) => (
-                <div
-                  key={ep.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3.5"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <StatusBadge status={ep.status} />
-                      <CircuitBadge state={ep.circuit.state} failures={ep.circuit.failures} />
-                      <span className="font-mono text-[11px] text-slate-500">{shortId(ep.id)}</span>
-                    </div>
-                    <p className="mt-1.5 truncate font-mono text-xs text-slate-100">{ep.url}</p>
-                    <p className="mt-1 text-[11px] text-slate-400">
-                      Events: <code className="font-mono text-slate-300">{ep.event_types.join(', ')}</code> ·{' '}
-                      {ep.max_rps} rps · conc {ep.max_concurrency} · max {ep.max_attempts} attempts
-                    </p>
-                  </div>
+        <nav className="side-nav" aria-label="Console views">
+          {(['Monitor', 'Configure'] as const).map((group) => (
+            <div key={group} style={{ display: 'contents' }}>
+              <div className="nav-group-label">{group}</div>
+              {navItems
+                .filter((item) => item.group === group)
+                .map(({ id, label, icon: Icon }) => (
                   <button
+                    key={id}
                     type="button"
-                    onClick={() => void handleToggleEndpoint(ep)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800"
+                    onClick={() => setTab(id)}
+                    aria-current={tab === id ? 'page' : undefined}
+                    className={`nav-item${tab === id ? ' is-active' : ''}`}
                   >
-                    {ep.status === 'ACTIVE' ? (
-                      <>
-                        <Pause className="h-3.5 w-3.5" /> Pause
-                      </>
-                    ) : (
-                      <>
-                        <Play className="h-3.5 w-3.5" /> Resume
-                      </>
-                    )}
-                  </button>
-                </div>
-              ))}
-              {endpoints.length === 0 && (
-                <p className="py-10 text-center text-xs text-slate-500">No endpoints registered yet.</p>
-              )}
-            </div>
-          </div>
-        </section>
-      )}
-
-      {tab === 'dlq' && (
-        <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                aria-label="Filter DLQ by endpoint"
-                value={dlqFilterEndpoint}
-                onChange={(e) => setDlqFilterEndpoint(e.target.value)}
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
-              >
-                <option value="">All endpoints</option>
-                {endpoints.map((ep) => (
-                  <option key={ep.id} value={ep.id}>{shortId(ep.id)} · {ep.url}</option>
-                ))}
-              </select>
-              <input
-                aria-label="Filter DLQ by event type"
-                placeholder="Filter event_type..."
-                value={dlqFilterEvent}
-                onChange={(e) => setDlqFilterEvent(e.target.value)}
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-200"
-              />
-            </div>
-            <button
-              type="button"
-              disabled={filteredDLQ.length === 0}
-              onClick={() =>
-                void handleReplay({
-                  endpoint_id: dlqFilterEndpoint || undefined,
-                  event_type: dlqFilterEvent.trim() || undefined,
-                  limit: 100,
-                })
-              }
-              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-400 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <RotateCcw className="h-3.5 w-3.5" /> Replay DLQ ({filteredDLQ.length})
-            </button>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
-                <tr>
-                  <th className="py-2 pr-3">Event Type</th>
-                  <th className="py-2 pr-3">Endpoint</th>
-                  <th className="py-2 pr-3">Last Error</th>
-                  <th className="py-2 pr-3">Attempts</th>
-                  <th className="py-2 pr-3">Updated</th>
-                  <th className="py-2 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60">
-                {filteredDLQ.map((item) => (
-                  <tr key={item.id} className="hover:bg-slate-800/30">
-                    <td className="py-2.5 pr-3 font-mono text-slate-100">{item.event_type}</td>
-                    <td className="max-w-[200px] truncate py-2.5 pr-3 font-mono text-slate-400">{item.endpoint_url}</td>
-                    <td className="max-w-[240px] truncate py-2.5 pr-3 text-rose-300">{item.last_error || '—'}</td>
-                    <td className="py-2.5 pr-3 font-mono text-slate-300">{item.attempt_count}</td>
-                    <td className="py-2.5 pr-3 font-mono text-slate-500">{formatTime(item.updated_at)}</td>
-                    <td className="py-2.5 text-right">
-                      <button
-                        type="button"
-                        onClick={() => void handleReplay({ delivery_id: item.id, limit: 1 })}
-                        className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
-                      >
-                        <Send className="h-3 w-3" /> Replay
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-                {filteredDLQ.length === 0 && (
-                  <tr>
-                    <td colSpan={6} className="py-10 text-center text-slate-500">
-                      Dead-letter queue is empty.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      )}
-
-      {tab === 'chaos' && (
-        <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
-          {!chaosAvailable ? (
-            <p className="text-xs text-slate-400">
-              Mock sink chaos proxy is disabled in this environment (enabled only when <code className="font-mono">MOCK_SINK_CONTROL_URL</code> is set in development).
-            </p>
-          ) : (
-            <div className="space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-sm font-semibold text-white">Chaos Mock Sink Controls</h2>
-                  <p className="text-xs text-slate-400">
-                    Active mode: <code className="font-mono font-semibold text-emerald-300">{chaos?.mode ?? '—'}</code> · Total received:{' '}
-                    <code className="font-mono text-slate-200">{chaos?.total_counter ?? 0}</code>
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleResetChaos()}
-                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
-                >
-                  Reset Receiver
-                </button>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {[
-                  ['200', '200 Healthy'],
-                  ['503', '503 Failing'],
-                  ['429', '429 Rate Limited'],
-                  ['410', '410 Permanent (DLQ)'],
-                  ['slow', 'Slow Tarpit (3s)'],
-                ].map(([mode, label]) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    onClick={() => void handleSetChaosMode(mode)}
-                    className={`rounded-lg border px-3.5 py-2 text-xs font-medium transition ${
-                      chaos?.mode === mode
-                        ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200'
-                        : 'border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
-                    }`}
-                  >
+                    <Icon size={15} strokeWidth={1.8} />
                     {label}
                   </button>
                 ))}
-              </div>
-              <div>
-                <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Recent Received Webhooks (HMAC Verification)
-                </h3>
-                <ul className="max-h-96 space-y-2 overflow-y-auto">
-                  {(chaos?.events ?? []).map((ev, i) => (
-                    <li key={`${ev.delivery_id}-${i}`} className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono font-semibold text-slate-100">{ev.event_type}</span>
-                          <span className="font-mono text-slate-400">HTTP {ev.response_status}</span>
-                          {ev.signature_verified === true && (
-                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                              HMAC VERIFIED
-                            </span>
-                          )}
-                          {ev.signature_verified === false && (
-                            <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300">
-                              HMAC INVALID
-                            </span>
-                          )}
-                        </div>
-                        <span className="font-mono text-[10px] text-slate-500">{formatTime(ev.received_at)}</span>
-                      </div>
-                      {ev.trace_id && (
-                        <a
-                          href={`${JAEGER_BASE}${ev.trace_id}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="mt-1 inline-flex items-center gap-1 font-mono text-[10px] text-sky-400 hover:underline"
-                        >
-                          Jaeger trace {shortId(ev.trace_id)} <ExternalLink className="h-2.5 w-2.5" />
-                        </a>
-                      )}
-                    </li>
-                  ))}
-                  {(chaos?.events?.length ?? 0) === 0 && (
-                    <li className="py-6 text-center text-xs text-slate-500">No webhooks received yet.</li>
-                  )}
-                </ul>
-              </div>
+            </div>
+          ))}
+        </nav>
+
+        <div className="sidebar-foot">
+          <span>Operator session</span>
+          <span className="mono">
+            {tenants.length > 0 ? `${tenants.length} tenant${tenants.length === 1 ? '' : 's'} · ` : ''}
+            {endpoints.length} endpoint{endpoints.length === 1 ? '' : 's'}
+          </span>
+        </div>
+      </aside>
+
+      <div className="workspace">
+        <header className="topbar">
+          <div className="topbar-title">
+            <h1>RelayGrid Operator Console</h1>
+            <p className="topbar-sub">
+              {SECTION_META[tab].detail} · {endpoints.length} endpoint{endpoints.length === 1 ? '' : 's'}
+            </p>
+          </div>
+          <div className="topbar-actions">
+            <span className={`conn conn-${sseState}`}>
+              <span className="conn-dot" aria-hidden="true" />
+              SSE {sseState}
+            </span>
+            {stats.redis_degraded && (
+              <span className="badge badge-warn">
+                <AlertTriangle size={11} /> Redis degraded
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => void loadAll(token)}
+              className="btn btn-secondary btn-sm"
+            >
+              <RefreshCw size={13} /> Refresh
+            </button>
+            <button type="button" onClick={handleSignOut} className="btn btn-ghost btn-sm">
+              Disconnect
+            </button>
+          </div>
+        </header>
+
+        <main className="content">
+          {notice && (
+            <div role="status" className="banner banner-success">
+              <span className="banner-main">
+                <CheckCircle2 size={14} /> {notice}
+              </span>
+              <button
+                type="button"
+                onClick={() => setNotice('')}
+                aria-label="Dismiss notice"
+                className="banner-close"
+              >
+                <X size={13} />
+              </button>
             </div>
           )}
-        </section>
-      )}
+          {errorMsg && (
+            <div role="alert" className="banner banner-error">
+              <span className="banner-main">
+                <AlertTriangle size={14} /> {errorMsg}
+              </span>
+              <button
+                type="button"
+                onClick={() => setErrorMsg('')}
+                aria-label="Dismiss error"
+                className="banner-close"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
 
-      {/* Delivery Attempt Drawer */}
+          <section aria-label="Key metrics" className="metric-bar">
+            <Metric label="Delivered" value={stats.delivered} />
+            <Metric label="Pending" value={stats.pending} />
+            <Metric label="Retrying" value={stats.retry_scheduled} />
+            <Metric label="DLQ" value={stats.dlq} tone={stats.dlq > 0 ? 'danger' : undefined} />
+            <Metric label="Outbox Lag" value={stats.outbox_unpublished} tone={stats.outbox_unpublished > 0 ? 'warn' : undefined} />
+            <Metric label="Open Circuits" value={openCircuits} tone={openCircuits > 0 ? 'warn' : undefined} />
+          </section>
+
+          {tab === 'live' && (
+            <section className="live-grid">
+              <div className="panel">
+                <div className="panel-head">
+                  <h2 className="panel-title">Real-Time SSE Stream</h2>
+                  <span className="panel-meta">{liveEvents.length} events</span>
+                </div>
+                {liveEvents.length === 0 ? (
+                  <p className="empty-state" style={{ margin: 0 }}>
+                    Waiting for <code>delivery_update</code> frames over SSE…
+                  </p>
+                ) : (
+                  <ul className="stream-list">
+                    {liveEvents.map((ev, idx) => (
+                      <li key={`${ev.delivery_id}-${ev.ts}-${idx}`} className="stream-item">
+                        <div className="stream-row">
+                          <StatusBadge status={ev.status} />
+                          <span className="mono stream-time">{formatTime(ev.ts)}</span>
+                        </div>
+                        <div className="stream-row stream-detail">
+                          <span className="mono stream-event">{ev.event_type}</span>
+                          <span className="mono stream-meta">
+                            {ev.http_status ? `HTTP ${ev.http_status}` : ev.outcome ?? '—'} · {ev.latency_ms}ms
+                          </span>
+                        </div>
+                        {ev.trace_id && (
+                          <a
+                            href={`${JAEGER_BASE}${ev.trace_id}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="trace-link"
+                          >
+                            trace {shortId(ev.trace_id)} <ExternalLink size={10} />
+                          </a>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <div className="panel">
+                <div className="panel-head">
+                  <h2 className="panel-title">Recent Deliveries</h2>
+                  <span className="panel-meta">{deliveries.length} shown</span>
+                </div>
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Status</th>
+                        <th>Event Type</th>
+                        <th>Endpoint</th>
+                        <th>Tries</th>
+                        <th>Updated</th>
+                        <th />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {deliveries.map((d) => (
+                        <tr
+                          key={d.id}
+                          onClick={() => void handleInspectDelivery(d.id)}
+                          className="is-clickable"
+                        >
+                          <td>
+                            <StatusBadge status={d.status} />
+                          </td>
+                          <td className="mono cell-mono">{d.event_type}</td>
+                          <td className="cell-url">{d.endpoint_url}</td>
+                          <td className="mono cell-mono">{d.attempt_count}</td>
+                          <td className="cell-time">{formatTime(d.updated_at)}</td>
+                          <td className="cell-actions">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleInspectDelivery(d.id);
+                              }}
+                              className="btn btn-secondary btn-sm"
+                              aria-label={`Inspect delivery ${shortId(d.id)}`}
+                            >
+                              Inspect
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                      {deliveries.length === 0 && (
+                        <tr className="empty-row">
+                          <td colSpan={6}>No deliveries recorded yet.</td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {tab === 'endpoints' && (
+            <section className="endpoints-grid">
+              <form onSubmit={handleCreateEndpoint} className="panel">
+                <div className="panel-head">
+                  <h2 className="panel-title">
+                    <Plus size={14} /> Register Endpoint
+                  </h2>
+                </div>
+                <div className="panel-body form-stack">
+                  {tenants.length > 0 && (
+                    <label className="field">
+                      <span className="field-label">Tenant</span>
+                      <select
+                        value={epTenantId}
+                        onChange={(e) => setEpTenantId(e.target.value)}
+                        className="select"
+                      >
+                        {tenants.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  <label className="field">
+                    <span className="field-label">Webhook URL</span>
+                    <input
+                      required
+                      type="url"
+                      value={epUrl}
+                      onChange={(e) => setEpUrl(e.target.value)}
+                      className="input input-mono"
+                    />
+                  </label>
+                  <label className="field">
+                    <span className="field-label">Event Patterns (comma-separated)</span>
+                    <input
+                      required
+                      value={epEvents}
+                      onChange={(e) => setEpEvents(e.target.value)}
+                      className="input input-mono"
+                    />
+                  </label>
+                  <div className="form-grid-3">
+                    <label className="field">
+                      <span className="field-label">Max RPS</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={1000}
+                        value={epRps}
+                        onChange={(e) => setEpRps(Number(e.target.value))}
+                        className="input input-mono"
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Conc</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={50}
+                        value={epConc}
+                        onChange={(e) => setEpConc(Number(e.target.value))}
+                        className="input input-mono"
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Retries</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={epAttempts}
+                        onChange={(e) => setEpAttempts(Number(e.target.value))}
+                        className="input input-mono"
+                      />
+                    </label>
+                  </div>
+                  <button type="submit" className="btn btn-primary btn-block">
+                    Create Endpoint
+                  </button>
+                  {newEndpointSecret && (
+                    <div className="secret-box">
+                      <strong>One-time signing secret (save now)</strong>
+                      <code>{newEndpointSecret}</code>
+                    </div>
+                  )}
+                </div>
+              </form>
+
+              <div className="panel">
+                <div className="panel-head">
+                  <h2 className="panel-title">Endpoints &amp; Distributed Circuit State</h2>
+                  <span className="panel-meta">
+                    {endpoints.length} registered
+                  </span>
+                </div>
+                <div className="endpoint-list">
+                  {endpoints.map((ep) => (
+                    <div key={ep.id} className="endpoint-item">
+                      <div className="endpoint-main">
+                        <div className="endpoint-badges">
+                          <StatusBadge status={ep.status} />
+                          <CircuitBadge state={ep.circuit.state} failures={ep.circuit.failures} />
+                          <span className="mono id-chip">{shortId(ep.id)}</span>
+                        </div>
+                        <p className="endpoint-url">{ep.url}</p>
+                        <p className="endpoint-meta" style={{ margin: 0 }}>
+                          <span>
+                            Events <code>{ep.event_types.join(', ')}</code>
+                          </span>
+                          <span>{ep.max_rps} rps</span>
+                          <span>conc {ep.max_concurrency}</span>
+                          <span>max {ep.max_attempts} attempts</span>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleEndpoint(ep)}
+                        className="btn btn-secondary btn-sm"
+                      >
+                        {ep.status === 'ACTIVE' ? (
+                          <>
+                            <Pause size={12} /> Pause
+                          </>
+                        ) : (
+                          <>
+                            <Play size={12} /> Resume
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  ))}
+                  {endpoints.length === 0 && (
+                    <p className="empty-state" style={{ margin: 0 }}>
+                      No endpoints registered yet.
+                    </p>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {tab === 'dlq' && (
+            <section className="panel">
+              <div className="panel-head">
+                <h2 className="panel-title">Dead-Letter Queue</h2>
+                <span className="panel-meta">
+                  {filteredDLQ.length} of {dlqItems.length} deliveries
+                </span>
+              </div>
+              <div className="toolbar">
+                <div className="toolbar-group">
+                  <select
+                    aria-label="Filter DLQ by endpoint"
+                    value={dlqFilterEndpoint}
+                    onChange={(e) => setDlqFilterEndpoint(e.target.value)}
+                    className="select"
+                  >
+                    <option value="">All endpoints</option>
+                    {endpoints.map((ep) => (
+                      <option key={ep.id} value={ep.id}>
+                        {shortId(ep.id)} · {ep.url}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    aria-label="Filter DLQ by event type"
+                    placeholder="Filter event_type..."
+                    value={dlqFilterEvent}
+                    onChange={(e) => setDlqFilterEvent(e.target.value)}
+                    className="input input-mono"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={filteredDLQ.length === 0}
+                  onClick={() =>
+                    void handleReplay({
+                      endpoint_id: dlqFilterEndpoint || undefined,
+                      event_type: dlqFilterEvent.trim() || undefined,
+                      limit: 100,
+                    })
+                  }
+                  className="btn btn-danger btn-sm"
+                >
+                  <RotateCcw size={13} /> Replay DLQ ({filteredDLQ.length})
+                </button>
+              </div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Event Type</th>
+                      <th>Endpoint</th>
+                      <th>Last Error</th>
+                      <th>Attempts</th>
+                      <th>Updated</th>
+                      <th className="cell-actions">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredDLQ.map((item) => (
+                      <tr key={item.id}>
+                        <td className="mono cell-mono">{item.event_type}</td>
+                        <td className="cell-url">{item.endpoint_url}</td>
+                        <td className="cell-error">{item.last_error || '—'}</td>
+                        <td className="mono cell-mono">{item.attempt_count}</td>
+                        <td className="cell-time">{formatTime(item.updated_at)}</td>
+                        <td className="cell-actions">
+                          <button
+                            type="button"
+                            onClick={() => void handleReplay({ delivery_id: item.id, limit: 1 })}
+                            className="btn btn-secondary btn-sm"
+                          >
+                            <Send size={12} /> Replay
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                    {filteredDLQ.length === 0 && (
+                      <tr className="empty-row">
+                        <td colSpan={6}>Dead-letter queue is empty.</td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {tab === 'chaos' && (
+            <section className="panel">
+              <div className="panel-head">
+                <h2 className="panel-title">Chaos Mock Sink Controls</h2>
+                {chaosAvailable && (
+                  <span className="panel-meta">
+                    Active mode <code>{chaos?.mode ?? '—'}</code>
+                  </span>
+                )}
+              </div>
+              {!chaosAvailable ? (
+                <div className="panel-body">
+                  <p style={{ margin: 0, fontSize: 12, color: 'var(--text-2)' }}>
+                    Mock sink chaos proxy is disabled in this environment (enabled only when{' '}
+                    <code className="mono">MOCK_SINK_CONTROL_URL</code> is set in development).
+                  </p>
+                </div>
+              ) : (
+                <div className="chaos-body">
+                  <div className="chaos-summary">
+                    <p className="chaos-readout" style={{ margin: 0 }}>
+                      Active mode: <code>{chaos?.mode ?? '—'}</code> · Total received:{' '}
+                      <code>{chaos?.total_counter ?? 0}</code>
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void handleResetChaos()}
+                      className="btn btn-secondary btn-sm"
+                    >
+                      Reset Receiver
+                    </button>
+                  </div>
+                  <div className="mode-row">
+                    {[
+                      ['200', '200 Healthy'],
+                      ['503', '503 Failing'],
+                      ['429', '429 Rate Limited'],
+                      ['410', '410 Permanent (DLQ)'],
+                      ['slow', 'Slow Tarpit (3s)'],
+                    ].map(([mode, label]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => void handleSetChaosMode(mode)}
+                        className={`mode-btn${chaos?.mode === mode ? ' is-active' : ''}`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div>
+                    <h3 className="section-label">Recent Received Webhooks (HMAC Verification)</h3>
+                    <ul className="webhook-list">
+                      {(chaos?.events ?? []).map((ev, i) => (
+                        <li key={`${ev.delivery_id}-${i}`} className="webhook-item">
+                          <div className="webhook-row">
+                            <div className="webhook-left">
+                              <span className="mono webhook-event">{ev.event_type}</span>
+                              <span className="mono webhook-status">HTTP {ev.response_status}</span>
+                              {ev.signature_verified === true && (
+                                <span className="badge badge-success badge-dot">HMAC verified</span>
+                              )}
+                              {ev.signature_verified === false && (
+                                <span className="badge badge-danger badge-dot">HMAC invalid</span>
+                              )}
+                            </div>
+                            <span className="mono stream-time">{formatTime(ev.received_at)}</span>
+                          </div>
+                          {ev.trace_id && (
+                            <a
+                              href={`${JAEGER_BASE}${ev.trace_id}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="trace-link"
+                            >
+                              Jaeger trace {shortId(ev.trace_id)} <ExternalLink size={10} />
+                            </a>
+                          )}
+                        </li>
+                      ))}
+                      {(chaos?.events?.length ?? 0) === 0 && (
+                        <li className="empty-state">No webhooks received yet.</li>
+                      )}
+                    </ul>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+        </main>
+      </div>
+
       {selectedDelivery && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="Delivery attempt details"
-          className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-xs"
+          className="drawer-backdrop"
           onClick={() => setSelectedDelivery(null)}
         >
-          <div
-            className="h-full w-full max-w-lg overflow-y-auto border-l border-slate-800 bg-slate-950 p-6 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white">Delivery Inspection</h2>
+          <aside className="drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="drawer-head">
+              <div>
+                <p className="eyebrow">Delivery</p>
+                <h2 className="drawer-title">Delivery Inspection</h2>
+              </div>
               <button
                 type="button"
                 aria-label="Close delivery inspection"
                 onClick={() => setSelectedDelivery(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                className="icon-btn"
               >
-                <X className="h-4 w-4" />
+                <X size={15} />
               </button>
             </div>
-            <dl className="mb-5 space-y-2 rounded-lg border border-slate-800 bg-slate-900/60 p-3 text-xs">
-              <div className="flex justify-between"><dt className="text-slate-400">Status</dt><dd><StatusBadge status={selectedDelivery.delivery.status} /></dd></div>
-              <div className="flex justify-between"><dt className="text-slate-400">Event Type</dt><dd className="font-mono text-slate-100">{selectedDelivery.delivery.event_type}</dd></div>
-              <div className="flex justify-between"><dt className="text-slate-400">Delivery ID</dt><dd className="font-mono text-slate-300">{selectedDelivery.delivery.id}</dd></div>
-              <div className="flex justify-between"><dt className="text-slate-400">Endpoint</dt><dd className="max-w-[260px] truncate font-mono text-slate-300">{selectedDelivery.delivery.endpoint_url}</dd></div>
-            </dl>
-            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">Immutable Attempt Log</h3>
-            <ul className="space-y-2">
-              {selectedDelivery.attempts.map((a) => (
-                <li key={a.id} className="rounded-lg border border-slate-800 bg-slate-900/50 p-3 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono text-slate-200">#{a.attempt_number} · {a.worker_id}</span>
-                    <StatusBadge status={a.outcome} />
-                  </div>
-                  <p className="mt-1 font-mono text-[11px] text-slate-400">
-                    HTTP {a.http_status ?? '—'} · {a.latency_ms}ms · {formatTime(a.created_at)}
-                  </p>
-                  {a.response_snippet && (
-                    <pre className="mt-2 max-h-24 overflow-auto rounded bg-slate-950 p-2 font-mono text-[10px] text-slate-300">
-                      {a.response_snippet}
-                    </pre>
+            <div className="drawer-body">
+              <dl className="kv">
+                <div>
+                  <dt>Status</dt>
+                  <dd>
+                    <StatusBadge status={selectedDelivery.delivery.status} />
+                  </dd>
+                </div>
+                <div>
+                  <dt>Event Type</dt>
+                  <dd>{selectedDelivery.delivery.event_type}</dd>
+                </div>
+                <div>
+                  <dt>Delivery ID</dt>
+                  <dd>{selectedDelivery.delivery.id}</dd>
+                </div>
+                <div>
+                  <dt>Endpoint</dt>
+                  <dd className="cell-url" style={{ maxWidth: 300 }}>
+                    {selectedDelivery.delivery.endpoint_url}
+                  </dd>
+                </div>
+              </dl>
+              <div>
+                <h3 className="section-label">Immutable Attempt Log</h3>
+                <ul className="attempt-list">
+                  {selectedDelivery.attempts.map((a) => (
+                    <li key={a.id} className="attempt-item">
+                      <div className="attempt-head">
+                        <span className="attempt-id">
+                          #{a.attempt_number} · {a.worker_id}
+                        </span>
+                        <StatusBadge status={a.outcome} />
+                      </div>
+                      <p className="attempt-meta">
+                        HTTP {a.http_status ?? '—'} · {a.latency_ms}ms · {formatTime(a.created_at)}
+                      </p>
+                      {a.response_snippet && (
+                        <pre className="response-snippet">{a.response_snippet}</pre>
+                      )}
+                      {a.trace_id && (
+                        <a
+                          href={`${JAEGER_BASE}${a.trace_id}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="trace-link"
+                        >
+                          Open trace {shortId(a.trace_id)} in Jaeger <ExternalLink size={10} />
+                        </a>
+                      )}
+                    </li>
+                  ))}
+                  {selectedDelivery.attempts.length === 0 && (
+                    <li className="empty-state" style={{ padding: '14px 0' }}>
+                      No attempts recorded yet.
+                    </li>
                   )}
-                  {a.trace_id && (
-                    <a
-                      href={`${JAEGER_BASE}${a.trace_id}`}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="mt-1.5 inline-flex items-center gap-1 font-mono text-[10px] text-sky-400 hover:underline"
-                    >
-                      Open trace {shortId(a.trace_id)} in Jaeger <ExternalLink className="h-2.5 w-2.5" />
-                    </a>
-                  )}
-                </li>
-              ))}
-              {selectedDelivery.attempts.length === 0 && (
-                <li className="py-4 text-center text-xs text-slate-500">No attempts recorded yet.</li>
-              )}
-            </ul>
-          </div>
+                </ul>
+              </div>
+            </div>
+          </aside>
         </div>
       )}
     </div>
   );
 }
 
-function KpiCard({
+function Metric({
   label,
   value,
   tone,
 }: {
   label: string;
   value: number;
-  tone: 'emerald' | 'sky' | 'amber' | 'rose' | 'slate';
+  tone?: 'warn' | 'danger';
 }) {
-  const colors = {
-    emerald: 'text-emerald-300 border-emerald-500/20',
-    sky: 'text-sky-300 border-sky-500/20',
-    amber: 'text-amber-300 border-amber-500/20',
-    rose: 'text-rose-300 border-rose-500/20',
-    slate: 'text-slate-200 border-slate-800',
-  };
   return (
-    <div className={`rounded-xl border bg-slate-900/70 p-3.5 ${colors[tone]}`}>
-      <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">{label}</p>
-      <p className="mt-1 font-mono text-2xl font-semibold tabular-nums">{value}</p>
+    <div className="metric">
+      <p className="metric-label">{label}</p>
+      <p className={`metric-value${tone ? ` is-${tone}` : ''}`}>{value}</p>
     </div>
   );
 }
