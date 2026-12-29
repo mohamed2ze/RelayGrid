@@ -74,6 +74,17 @@ export interface DeliveryUpdate {
   ts: string;
 }
 
+export interface MeResponse {
+  is_admin: boolean;
+  scopes: string[];
+  tenant_id: string;
+  chaos_enabled: boolean;
+}
+
+export interface ConfigResponse {
+  jaeger_base_url: string;
+}
+
 export interface StatsResponse {
   pending: number;
   retry_scheduled: number;

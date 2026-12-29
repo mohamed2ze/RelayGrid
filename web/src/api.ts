@@ -1,8 +1,10 @@
 import type {
+  ConfigResponse,
   Delivery,
   DeliveryAttempt,
   DeliveryUpdate,
   Endpoint,
+  MeResponse,
   MockSinkStatus,
   ProblemError,
   StatsResponse,
@@ -50,6 +52,8 @@ async function request<T>(token: string, path: string, init: RequestInit = {}): 
 }
 
 export const api = {
+  getMe: (token: string) => request<MeResponse>(token, '/v1/me'),
+  getConfig: (token: string) => request<ConfigResponse>(token, '/v1/config'),
   getStats: (token: string) => request<StatsResponse>(token, '/v1/stats'),
   listTenants: (token: string) => request<{ items: Tenant[] }>(token, '/v1/tenants'),
   createTenant: (token: string, name: string) =>
@@ -103,7 +107,13 @@ export const api = {
     ),
   replayDLQ: (
     token: string,
-    payload: { delivery_id?: string; endpoint_id?: string; event_type?: string; limit?: number },
+    payload: {
+      tenant_id?: string;
+      delivery_id?: string;
+      endpoint_id?: string;
+      event_type?: string;
+      limit?: number;
+    },
   ) =>
     request<{ requeued_count: number; replay_job_id: string }>(token, '/v1/dlq/replay', {
       method: 'POST',

@@ -41,10 +41,20 @@ test('console renders endpoint creation, live SSE tail update, chaos toggle, and
     },
   ];
 
+  let replayBody: Record<string, unknown> | null = null;
+
   // If running against a real live server (E2E_BASE_URL), skip stub interception.
   if (!process.env.E2E_BASE_URL) {
     await page.route('**/v1/**', async (route) => {
       const url = new URL(route.request().url());
+      if (url.pathname === '/v1/me') {
+        return route.fulfill({
+          json: { is_admin: true, scopes: ['admin'], tenant_id: '', chaos_enabled: true },
+        });
+      }
+      if (url.pathname === '/v1/config') {
+        return route.fulfill({ json: { jaeger_base_url: 'http://jaeger.e2e.test:16686' } });
+      }
       if (url.pathname === '/v1/stats') {
         return route.fulfill({
           json: {
@@ -91,6 +101,7 @@ test('console renders endpoint creation, live SSE tail update, chaos toggle, and
         return route.fulfill({ json: { items: dlqItems } });
       }
       if (url.pathname === '/v1/dlq/replay') {
+        replayBody = route.request().postDataJSON() as Record<string, unknown>;
         const count = dlqItems.length;
         dlqItems = [];
         return route.fulfill({ status: 202, json: { requeued_count: count, replay_job_id: 'job-e2e-1' } });
@@ -150,6 +161,7 @@ test('console renders endpoint creation, live SSE tail update, chaos toggle, and
     await page.getByRole('button', { name: /Replay DLQ/i }).click();
     await expect(page.getByText(/Requeued 1 DLQ delivery/i)).toBeVisible();
     await expect(page.getByText(/Dead-letter queue is empty/i)).toBeVisible();
+    expect(replayBody).toMatchObject({ tenant_id: 't-e2e-1', limit: 100 });
   }
 
   expect(consoleErrors).toEqual([]);

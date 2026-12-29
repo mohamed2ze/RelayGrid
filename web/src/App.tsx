@@ -22,6 +22,7 @@ import type {
   DeliveryAttempt,
   DeliveryUpdate,
   Endpoint,
+  MeResponse,
   MockSinkStatus,
   StatsResponse,
   Tenant,
@@ -29,7 +30,11 @@ import type {
 
 type Tab = 'live' | 'endpoints' | 'dlq' | 'chaos';
 const TOKEN_STORAGE_KEY = 'relaygrid_operator_token';
-const JAEGER_BASE = 'http://localhost:16686/trace/';
+const DEFAULT_JAEGER_BASE = 'http://127.0.0.1:16686';
+
+function traceURL(base: string, traceId: string): string {
+  return `${base.replace(/\/+$/, '')}/trace/${traceId}`;
+}
 
 const SECTION_META: Record<Tab, { detail: string }> = {
   live: { detail: 'Real-time delivery stream and recent attempts' },
@@ -43,6 +48,8 @@ export function App() {
   const [tokenDraft, setTokenDraft] = useState<string>(token);
   const [authed, setAuthed] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string>('');
+  const [me, setMe] = useState<MeResponse | null>(null);
+  const [jaegerBase, setJaegerBase] = useState<string>(DEFAULT_JAEGER_BASE);
 
   const [tab, setTab] = useState<Tab>('live');
   const [sseState, setSseState] = useState<'connected' | 'reconnecting' | 'error'>('reconnecting');
@@ -77,6 +84,7 @@ export function App() {
 
   const [dlqFilterEndpoint, setDlqFilterEndpoint] = useState<string>('');
   const [dlqFilterEvent, setDlqFilterEvent] = useState<string>('');
+  const [dlqTenantFilter, setDlqTenantFilter] = useState<string>('');
 
   const liveRefreshTimer = useRef<number | null>(null);
 
@@ -89,12 +97,18 @@ export function App() {
   const loadAll = useCallback(
     async (activeToken: string) => {
       try {
-        const [st, eps, dlvs, dlqs] = await Promise.all([
+        const [meResp, configResp, st, eps, dlvs, dlqs] = await Promise.all([
+          api.getMe(activeToken),
+          api.getConfig(activeToken).catch(() => ({ jaeger_base_url: '' })),
           api.getStats(activeToken),
           api.listEndpoints(activeToken),
           api.listDeliveries(activeToken, new URLSearchParams({ limit: '50' })),
           api.listDLQ(activeToken, new URLSearchParams({ limit: '100' })),
         ]);
+        setMe(meResp);
+        if (configResp.jaeger_base_url) {
+          setJaegerBase(configResp.jaeger_base_url);
+        }
         setStats(st);
         setEndpoints(eps.items);
         setDeliveries(dlvs.items);
@@ -102,23 +116,32 @@ export function App() {
         setAuthed(true);
         setAuthError('');
 
-        // Tenants endpoint is admin-only; ignore 403 for tenant-scoped tokens.
-        try {
-          const ts = await api.listTenants(activeToken);
-          setTenants(ts.items);
-          setEpTenantId((prev) => prev || ts.items[0]?.id || '');
-        } catch {
+        if (meResp.is_admin) {
+          try {
+            const ts = await api.listTenants(activeToken);
+            setTenants(ts.items);
+            setEpTenantId((prev) => prev || ts.items[0]?.id || '');
+          } catch {
+            setTenants([]);
+          }
+        } else {
           setTenants([]);
+          setEpTenantId('');
         }
 
-        try {
-          const cs = await api.getChaosStatus(activeToken);
-          setChaos(cs);
-          setChaosAvailable(true);
-        } catch (err) {
-          if (err instanceof ApiError && err.problem.status === 404) {
-            setChaosAvailable(false);
+        if (meResp.chaos_enabled) {
+          try {
+            const cs = await api.getChaosStatus(activeToken);
+            setChaos(cs);
+            setChaosAvailable(true);
+          } catch (err) {
+            if (err instanceof ApiError && err.problem.status === 404) {
+              setChaosAvailable(false);
+            }
           }
+        } else {
+          setChaos(null);
+          setChaosAvailable(false);
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to connect to RelayGrid API';
@@ -178,6 +201,7 @@ export function App() {
     setToken('');
     setTokenDraft('');
     setAuthed(false);
+    setMe(null);
     setLiveEvents([]);
   };
 
@@ -189,7 +213,7 @@ export function App() {
         .map((s) => s.trim())
         .filter(Boolean);
       const created = await api.createEndpoint(token, {
-        tenant_id: epTenantId || undefined,
+        tenant_id: me?.is_admin ? epTenantId || undefined : undefined,
         url: epUrl.trim(),
         event_types: eventTypes,
         max_rps: Number(epRps),
@@ -215,7 +239,13 @@ export function App() {
     }
   };
 
-  const handleReplay = async (payload: { delivery_id?: string; endpoint_id?: string; event_type?: string; limit?: number }) => {
+  const handleReplay = async (payload: {
+    tenant_id?: string;
+    delivery_id?: string;
+    endpoint_id?: string;
+    event_type?: string;
+    limit?: number;
+  }) => {
     try {
       const res = await api.replayDLQ(token, payload);
       flashNotice(`Requeued ${res.requeued_count} DLQ deliver${res.requeued_count === 1 ? 'y' : 'ies'} (job ${shortId(res.replay_job_id)})`);
@@ -256,13 +286,36 @@ export function App() {
     }
   };
 
+  const dlqTenants = useMemo(() => {
+    const byId = new Map<string, string>();
+    for (const t of tenants) byId.set(t.id, t.name);
+    for (const item of dlqItems) {
+      if (!byId.has(item.tenant_id)) byId.set(item.tenant_id, shortId(item.tenant_id));
+    }
+    return Array.from(byId, ([id, name]) => ({ id, name }));
+  }, [tenants, dlqItems]);
+
+  useEffect(() => {
+    if (!me?.is_admin || dlqTenants.length === 0) return;
+    if (!dlqTenantFilter || !dlqTenants.some((t) => t.id === dlqTenantFilter)) {
+      setDlqTenantFilter(dlqTenants[0].id);
+    }
+  }, [me, dlqTenants, dlqTenantFilter]);
+
+  useEffect(() => {
+    if (tab === 'chaos' && !me?.chaos_enabled) {
+      setTab('live');
+    }
+  }, [tab, me]);
+
   const filteredDLQ = useMemo(() => {
     return dlqItems.filter((item) => {
+      if (me?.is_admin && dlqTenantFilter && item.tenant_id !== dlqTenantFilter) return false;
       if (dlqFilterEndpoint && item.endpoint_id !== dlqFilterEndpoint) return false;
-      if (dlqFilterEvent && !item.event_type.includes(dlqFilterEvent.trim())) return false;
+      if (dlqFilterEvent && item.event_type !== dlqFilterEvent.trim()) return false;
       return true;
     });
-  }, [dlqItems, dlqFilterEndpoint, dlqFilterEvent]);
+  }, [dlqItems, dlqTenantFilter, dlqFilterEndpoint, dlqFilterEvent, me]);
 
   const openCircuits = useMemo(
     () => endpoints.filter((e) => e.circuit.state !== 'CLOSED').length,
@@ -320,7 +373,9 @@ export function App() {
     { id: 'live', label: 'Live Tail', icon: Activity, group: 'Monitor' },
     { id: 'dlq', label: `DLQ (${stats.dlq})`, icon: RotateCcw, group: 'Monitor' },
     { id: 'endpoints', label: 'Endpoints & Circuits', icon: ShieldCheck, group: 'Configure' },
-    { id: 'chaos', label: 'Chaos Mock Sink', icon: Flame, group: 'Configure' },
+    ...(me?.chaos_enabled
+      ? [{ id: 'chaos' as const, label: 'Chaos Mock Sink', icon: Flame, group: 'Configure' }]
+      : []),
   ];
 
   return (
@@ -359,9 +414,12 @@ export function App() {
         </nav>
 
         <div className="sidebar-foot">
-          <span>Operator session</span>
+          <span>{me?.is_admin ? 'Operator session' : 'Tenant API key'}</span>
           <span className="mono">
-            {tenants.length > 0 ? `${tenants.length} tenant${tenants.length === 1 ? '' : 's'} · ` : ''}
+            {!me?.is_admin && me?.tenant_id ? `tenant ${shortId(me.tenant_id)} · ` : ''}
+            {me?.is_admin && tenants.length > 0
+              ? `${tenants.length} tenant${tenants.length === 1 ? '' : 's'} · `
+              : ''}
             {endpoints.length} endpoint{endpoints.length === 1 ? '' : 's'}
           </span>
         </div>
@@ -466,7 +524,7 @@ export function App() {
                         </div>
                         {ev.trace_id && (
                           <a
-                            href={`${JAEGER_BASE}${ev.trace_id}`}
+                            href={traceURL(jaegerBase, ev.trace_id)}
                             target="_blank"
                             rel="noreferrer"
                             className="trace-link"
@@ -692,6 +750,20 @@ export function App() {
               </div>
               <div className="toolbar">
                 <div className="toolbar-group">
+                  {me?.is_admin && dlqTenants.length > 0 && (
+                    <select
+                      aria-label="Filter DLQ by tenant"
+                      value={dlqTenantFilter}
+                      onChange={(e) => setDlqTenantFilter(e.target.value)}
+                      className="select"
+                    >
+                      {dlqTenants.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <select
                     aria-label="Filter DLQ by endpoint"
                     value={dlqFilterEndpoint}
@@ -715,9 +787,10 @@ export function App() {
                 </div>
                 <button
                   type="button"
-                  disabled={filteredDLQ.length === 0}
+                  disabled={filteredDLQ.length === 0 || (!!me?.is_admin && !dlqTenantFilter)}
                   onClick={() =>
                     void handleReplay({
+                      tenant_id: me?.is_admin ? dlqTenantFilter : me?.tenant_id || undefined,
                       endpoint_id: dlqFilterEndpoint || undefined,
                       event_type: dlqFilterEvent.trim() || undefined,
                       limit: 100,
@@ -840,7 +913,7 @@ export function App() {
                           </div>
                           {ev.trace_id && (
                             <a
-                              href={`${JAEGER_BASE}${ev.trace_id}`}
+                              href={traceURL(jaegerBase, ev.trace_id)}
                               target="_blank"
                               rel="noreferrer"
                               className="trace-link"
@@ -927,7 +1000,7 @@ export function App() {
                       )}
                       {a.trace_id && (
                         <a
-                          href={`${JAEGER_BASE}${a.trace_id}`}
+                          href={traceURL(jaegerBase, a.trace_id)}
                           target="_blank"
                           rel="noreferrer"
                           className="trace-link"
