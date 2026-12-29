@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -f "${ROOT_DIR}/.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "${ROOT_DIR}/.env"
+  set +a
+fi
+
 BASE_URL="${RELAYGRID_URL:-http://127.0.0.1:8081}"
 COUNT="${COUNT:-50}"
 ADMIN_TOKEN="${RELAY_ADMIN_TOKEN:-dev-admin-token-change-me-0123456}"

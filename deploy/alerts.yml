@@ -1,0 +1,56 @@
+groups:
+  - name: relaygrid
+    rules:
+      - alert: RelayGridTargetDown
+        expr: up{job=~"relay-(api|worker-.*)"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "RelayGrid scrape target {{ $labels.job }} is down"
+          description: "Prometheus has failed to scrape {{ $labels.instance }} for more than 1 minute."
+
+      - alert: RelayGridOutboxLagHigh
+        expr: max(relaygrid_outbox_unpublished_records) > 50
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RelayGrid outbox backlog is high"
+          description: "Unpublished outbox records have remained above 50 for 2 minutes (current: {{ $value }})."
+
+      - alert: RelayGridOutboxPublishErrors
+        expr: increase(relaygrid_outbox_publish_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RelayGrid outbox publish errors detected"
+          description: "The outbox relay recorded {{ $value }} publish errors in the last 5 minutes."
+
+      - alert: RelayGridDispatchFailures
+        expr: increase(relaygrid_dispatch_attempts_total{outcome=~"FAILED_.*"}[5m]) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RelayGrid webhook dispatch failures elevated"
+          description: "More than 10 failed delivery attempts ({{ $labels.outcome }}) occurred in the last 5 minutes."
+
+      - alert: RelayGridCircuitOpen
+        expr: increase(relaygrid_circuit_transitions_total{to_state="OPEN"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RelayGrid endpoint circuit breaker opened"
+          description: "An endpoint circuit transitioned to OPEN in the last 5 minutes."
+
+      - alert: RelayGridRedisDegraded
+        expr: max(relaygrid_redis_degraded) == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RelayGrid Redis coordination degraded"
+          description: "At least one RelayGrid process is running with the local fallback limiter/circuit because Redis is unavailable."

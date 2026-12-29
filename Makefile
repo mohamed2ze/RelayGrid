@@ -1,4 +1,4 @@
-.PHONY: web-build build generate test test-race test-integration lint vuln demo-up demo-burst demo-down verify
+.PHONY: web-build build generate generated-check docker-build test test-race test-integration lint vuln demo-up demo-burst demo-down verify
 
 SQLC_VERSION := v1.30.0
 GOVULNCHECK_VERSION := v1.1.4
@@ -18,11 +18,21 @@ generate:
 	GOBIN=$(CURDIR)/bin/tools go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@$(PROTOC_GEN_GO_GRPC_VERSION)
 	PATH=$(CURDIR)/bin/tools:$$PATH go run github.com/bufbuild/buf/cmd/buf@$(BUF_VERSION) generate
 
+generated-check: generate
+	git diff --exit-code -- internal/db internal/gen
+
+docker-build:
+	docker build --target relay-api -t relaygrid-relay-api:local .
+	docker build --target relay-worker -t relaygrid-relay-worker:local .
+	docker build --target mock-sink -t relaygrid-mock-sink:local .
+	docker build --target relayctl -t relaygrid-relayctl:local .
+
 build: web-build
 	go build -o bin/relay-api ./cmd/relay-api
 	go build -o bin/relay-worker ./cmd/relay-worker
 	go build -o bin/relayctl ./cmd/relayctl
 	go build -o bin/mock-sink ./cmd/mock-sink
+	go build -o bin/healthcheck ./cmd/healthcheck
 
 test: web-build
 	go test -race -coverprofile=coverage.out ./internal/... ./cmd/...

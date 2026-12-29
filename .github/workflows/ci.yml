@@ -33,7 +33,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: '1.26.x'
           cache: true
 
       - name: Install, check, test, and build Operator Console
@@ -45,6 +45,11 @@ jobs:
           pnpm test
           pnpm build
           pnpm audit --audit-level=high
+
+      - name: Check generated code drift
+        run: |
+          make generate
+          git diff --exit-code -- internal/db internal/gen
 
       - name: Run Go vet and golangci-lint
         run: |
@@ -64,7 +69,11 @@ jobs:
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
 
       - name: Validate Compose config
-        run: docker compose config --quiet
+        run: |
+          RELAY_MASTER_KEY="$(openssl rand -base64 32)" \
+          RELAY_KEY_PEPPER="$(openssl rand -base64 32)" \
+          RELAY_ADMIN_TOKEN="$(openssl rand -hex 24)" \
+          docker compose config --quiet
 
       - name: Run Playwright E2E console tests
         working-directory: web
@@ -91,3 +100,48 @@ jobs:
         uses: google/osv-scanner-action@fdde4934242abe4019a075c117e8a772aa41ba63 # v2.8.1
         with:
           scan-args: --recursive .
+
+  docker-images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build multi-stage container images
+        run: |
+          for target in relay-api relay-worker mock-sink relayctl; do
+            docker build --target "${target}" -t "relaygrid-${target}:ci" .
+          done
+
+      - name: Trivy image scan (relay-api)
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: relaygrid-relay-api:ci
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+
+      - name: Trivy image scan (relay-worker)
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: relaygrid-relay-worker:ci
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+
+      - name: Trivy image scan (mock-sink)
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: relaygrid-mock-sink:ci
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+
+      - name: Trivy image scan (relayctl)
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: relaygrid-relayctl:ci
+          severity: HIGH,CRITICAL
+          exit-code: '1'

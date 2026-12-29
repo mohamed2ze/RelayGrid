@@ -65,6 +65,7 @@ services:
     image: prom/prometheus:v3.2.1
     volumes:
       - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alerts.yml:/etc/prometheus/alerts.yml:ro
     ports:
       - "127.0.0.1:9095:9090"
 
@@ -76,9 +77,17 @@ services:
       MOCK_SINK_ADDR: ":9090"
       OTEL_SERVICE_NAME: mock-sink
       OTEL_EXPORTER_OTLP_ENDPOINT: otel-collector:4317
+      MOCK_SINK_CONTROL_TOKEN: ${MOCK_SINK_CONTROL_TOKEN:-dev-control-token-local-only-change-this}
       MOCK_SINK_SECRET: ${MOCK_SINK_SECRET:-}
     ports:
       - "127.0.0.1:9090:9090"
+    healthcheck:
+      test: ["CMD", "/healthcheck", "-url", "http://127.0.0.1:9090/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    stop_grace_period: 5s
     depends_on:
       - otel-collector
 
@@ -94,15 +103,26 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-relaygrid}:${POSTGRES_PASSWORD:-relaygrid_dev_only}@postgres:5432/${POSTGRES_DB:-relaygrid}?sslmode=disable
       NATS_URL: nats://nats:4222
       REDIS_URL: redis://redis:6379
-      RELAY_MASTER_KEY: ${RELAY_MASTER_KEY:-MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
-      RELAY_KEY_PEPPER: ${RELAY_KEY_PEPPER:-ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=}
-      RELAY_ADMIN_TOKEN: ${RELAY_ADMIN_TOKEN:-dev-admin-token-change-me-0123456}
+      RELAY_MASTER_KEY: ${RELAY_MASTER_KEY:?set RELAY_MASTER_KEY in .env (openssl rand -base64 32)}
+      RELAY_KEY_PEPPER: ${RELAY_KEY_PEPPER:?set RELAY_KEY_PEPPER in .env (openssl rand -base64 32)}
+      RELAY_ADMIN_TOKEN: ${RELAY_ADMIN_TOKEN:?set RELAY_ADMIN_TOKEN in .env (24+ random chars)}
       OTEL_SERVICE_NAME: relay-api
       OTEL_EXPORTER_OTLP_ENDPOINT: otel-collector:4317
+      JAEGER_BASE_URL: ${JAEGER_BASE_URL:-http://127.0.0.1:16686}
       MOCK_SINK_CONTROL_URL: http://mock-sink:9090
+      MOCK_SINK_CONTROL_TOKEN: ${MOCK_SINK_CONTROL_TOKEN:-dev-control-token-local-only-change-this}
+      RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-2000}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-4000}
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:9091:9091"
+    healthcheck:
+      test: ["CMD", "/healthcheck", "-url", "http://127.0.0.1:8080/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    stop_grace_period: 15s
     depends_on:
       postgres:
         condition: service_healthy
@@ -126,13 +146,20 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-relaygrid}:${POSTGRES_PASSWORD:-relaygrid_dev_only}@postgres:5432/${POSTGRES_DB:-relaygrid}?sslmode=disable
       NATS_URL: nats://nats:4222
       REDIS_URL: redis://redis:6379
-      RELAY_MASTER_KEY: ${RELAY_MASTER_KEY:-MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
-      RELAY_KEY_PEPPER: ${RELAY_KEY_PEPPER:-ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=}
+      RELAY_MASTER_KEY: ${RELAY_MASTER_KEY:?set RELAY_MASTER_KEY in .env (openssl rand -base64 32)}
+      RELAY_KEY_PEPPER: ${RELAY_KEY_PEPPER:?set RELAY_KEY_PEPPER in .env (openssl rand -base64 32)}
       OTEL_SERVICE_NAME: relay-worker
       OTEL_EXPORTER_OTLP_ENDPOINT: otel-collector:4317
       WORKER_ID: relaygrid-worker-1
       EXPECTED_WORKERS: "2"
       METRICS_ADDR: ":9092"
+    healthcheck:
+      test: ["CMD", "/healthcheck", "-url", "http://127.0.0.1:9092/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    stop_grace_period: 15s
     depends_on:
       postgres:
         condition: service_healthy
@@ -151,6 +178,13 @@ services:
     environment:
       <<: *worker-env
       WORKER_ID: relaygrid-worker-2
+    healthcheck:
+      test: ["CMD", "/healthcheck", "-url", "http://127.0.0.1:9092/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    stop_grace_period: 15s
     depends_on:
       postgres:
         condition: service_healthy

@@ -1,6 +1,9 @@
 # Local port override: host port 8080 is reserved by another project (emplyo-web).
 # Keep the API's in-network port at 8080 and publish it on 127.0.0.1:8081 instead.
 services:
+  postgres:
+    ports: !override
+      - "127.0.0.1:15432:5432"
   relay-api:
     ports: !override
       - "127.0.0.1:8081:8080"

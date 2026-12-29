@@ -19,22 +19,26 @@ ARG TARGETARCH=amd64
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/relay-api ./cmd/relay-api && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/relay-worker ./cmd/relay-worker && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/mock-sink ./cmd/mock-sink && \
-    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/relayctl ./cmd/relayctl
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/relayctl ./cmd/relayctl && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/healthcheck ./cmd/healthcheck
 
 FROM gcr.io/distroless/static-debian12:nonroot AS relay-api
 COPY --from=go-build /out/relay-api /relay-api
+COPY --from=go-build /out/healthcheck /healthcheck
 USER nonroot:nonroot
 EXPOSE 8080 9091
 ENTRYPOINT ["/relay-api"]
 
 FROM gcr.io/distroless/static-debian12:nonroot AS relay-worker
 COPY --from=go-build /out/relay-worker /relay-worker
+COPY --from=go-build /out/healthcheck /healthcheck
 USER nonroot:nonroot
 EXPOSE 9092
 ENTRYPOINT ["/relay-worker"]
 
 FROM gcr.io/distroless/static-debian12:nonroot AS mock-sink
 COPY --from=go-build /out/mock-sink /mock-sink
+COPY --from=go-build /out/healthcheck /healthcheck
 USER nonroot:nonroot
 EXPOSE 9090
 ENTRYPOINT ["/mock-sink"]
