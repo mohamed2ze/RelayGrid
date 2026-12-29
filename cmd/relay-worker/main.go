@@ -22,6 +22,7 @@ import (
 	"github.com/mohamed2ze/RelayGrid/internal/crypto"
 	"github.com/mohamed2ze/RelayGrid/internal/dispatch"
 	"github.com/mohamed2ze/RelayGrid/internal/outbox"
+	"github.com/mohamed2ze/RelayGrid/internal/retention"
 	"github.com/mohamed2ze/RelayGrid/internal/ssrf"
 	"github.com/mohamed2ze/RelayGrid/internal/stream"
 	"github.com/mohamed2ze/RelayGrid/internal/telemetry"
@@ -260,6 +261,20 @@ func run() int {
 		}
 		results <- loopResult{name: "delivery worker", err: err}
 	}()
+	if cfg.RetentionEnabled {
+		pruner := retention.NewPruner(pool, retention.Options{
+			Interval:    cfg.RetentionInterval,
+			EventsAge:   cfg.RetentionEventsAge,
+			OutboxAge:   cfg.RetentionOutboxAge,
+			AttemptsAge: cfg.RetentionAttemptsAge,
+			BatchSize:   cfg.RetentionBatchSize,
+		}, metrics, logger)
+		loopWG.Add(1)
+		go func() {
+			defer loopWG.Done()
+			_ = pruner.Run(loopCtx)
+		}()
+	}
 
 	logger.Info("relay-worker started",
 		"worker_id", cfg.WorkerID,

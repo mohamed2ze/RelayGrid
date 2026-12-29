@@ -56,8 +56,14 @@ type Config struct {
 	CBFailureThreshold  int
 	CBFailureWindow     time.Duration
 	CBCooldown          time.Duration
-	StreamName          string
-	ConsumerName        string
+	StreamName           string
+	ConsumerName         string
+	RetentionEnabled     bool
+	RetentionInterval    time.Duration
+	RetentionEventsAge   time.Duration
+	RetentionOutboxAge   time.Duration
+	RetentionAttemptsAge time.Duration
+	RetentionBatchSize   int
 }
 
 // LoadFromEnv parses and validates configuration from environment variables.
@@ -218,6 +224,31 @@ func Parse(getenv func(string) string, serviceName string) (Config, error) {
 		consumerName = "relay-workers"
 	}
 
+	retentionEnabled, err := parseBool(getenv("RETENTION_ENABLED"), true)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid RETENTION_ENABLED: %w", err)
+	}
+	retentionInterval, err := parseDurationDefault(getenv("RETENTION_INTERVAL"), 1*time.Hour)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid RETENTION_INTERVAL: %w", err)
+	}
+	retentionEventsAge, err := parseDurationDefault(getenv("RETENTION_EVENTS_MAX_AGE"), 30*24*time.Hour)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid RETENTION_EVENTS_MAX_AGE: %w", err)
+	}
+	retentionOutboxAge, err := parseDurationDefault(getenv("RETENTION_OUTBOX_MAX_AGE"), 7*24*time.Hour)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid RETENTION_OUTBOX_MAX_AGE: %w", err)
+	}
+	retentionAttemptsAge, err := parseDurationDefault(getenv("RETENTION_ATTEMPTS_MAX_AGE"), 30*24*time.Hour)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid RETENTION_ATTEMPTS_MAX_AGE: %w", err)
+	}
+	retentionBatchSize, err := parseIntDefault(getenv("RETENTION_BATCH_SIZE"), 1000, 1, 10000)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid RETENTION_BATCH_SIZE: %w", err)
+	}
+
 	return Config{
 		Env:                  env,
 		HTTPAddr:             stringDefault(getenv("HTTP_ADDR"), ":8080"),
@@ -252,6 +283,12 @@ func Parse(getenv func(string) string, serviceName string) (Config, error) {
 		CBCooldown:           cbCooldown,
 		StreamName:           streamName,
 		ConsumerName:         consumerName,
+		RetentionEnabled:     retentionEnabled,
+		RetentionInterval:    retentionInterval,
+		RetentionEventsAge:   retentionEventsAge,
+		RetentionOutboxAge:   retentionOutboxAge,
+		RetentionAttemptsAge: retentionAttemptsAge,
+		RetentionBatchSize:   retentionBatchSize,
 	}, nil
 }
 

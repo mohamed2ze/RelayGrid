@@ -113,6 +113,12 @@ func TestLoadFromEnvAndHelperBranches(t *testing.T) {
 		{"RETRY_MAX_DELAY", "bogus", "relay-worker"},
 		{"CB_FAILURE_WINDOW", "0s", "relay-worker"},
 		{"CB_COOLDOWN", "bogus", "relay-worker"},
+		{"RETENTION_ENABLED", "maybe", "relay-worker"},
+		{"RETENTION_INTERVAL", "0s", "relay-worker"},
+		{"RETENTION_EVENTS_MAX_AGE", "bogus", "relay-worker"},
+		{"RETENTION_OUTBOX_MAX_AGE", "-1h", "relay-worker"},
+		{"RETENTION_ATTEMPTS_MAX_AGE", "0h", "relay-worker"},
+		{"RETENTION_BATCH_SIZE", "99999", "relay-worker"},
 	} {
 		e := testEnv()
 		e[tc.key] = tc.val

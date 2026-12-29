@@ -31,6 +31,7 @@ type Metrics struct {
 	DispatchDuration   *prometheus.HistogramVec
 	CircuitTransitions *prometheus.CounterVec
 	DLQReplayed        prometheus.Counter
+	RetentionDeleted   *prometheus.CounterVec
 	RedisDegraded      prometheus.Gauge
 	SSEClients         prometheus.Gauge
 }
@@ -90,6 +91,10 @@ func NewMetricsFor(service string) *Metrics {
 			Name: "relaygrid_dlq_replayed_total",
 			Help: "Total DLQ deliveries requeued for replay.",
 		}),
+		RetentionDeleted: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "relaygrid_retention_deleted_total",
+			Help: "Total rows pruned by periodic retention cleanup by table.",
+		}, []string{"table"}),
 		RedisDegraded: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "relaygrid_redis_degraded",
 			Help: "1 when Redis coordination is degraded and local fallback is active, else 0.",
@@ -120,6 +125,7 @@ func NewMetricsFor(service string) *Metrics {
 			m.DispatchTotal,
 			m.DispatchDuration,
 			m.CircuitTransitions,
+			m.RetentionDeleted,
 			m.RedisDegraded,
 		)
 	default:
@@ -133,6 +139,7 @@ func NewMetricsFor(service string) *Metrics {
 			m.DispatchDuration,
 			m.CircuitTransitions,
 			m.DLQReplayed,
+			m.RetentionDeleted,
 			m.RedisDegraded,
 			m.SSEClients,
 		)
