@@ -1,8 +1,8 @@
 # Implementation Plan: RelayGrid
 
-> **Status (2026-12-28):** Slices 1–6 are implemented in the working tree, together with a full review-hardening pass across backend reliability, API/security/config/CLI/mock-sink, the Operator Console, operations/tests/CI/Docker/scripts, and documentation synchronization. Changes are currently uncommitted on branch `main` (latest committed baseline `20b25a7`); nothing has been pushed.
+> **Status (2026-12-29):** Slices 1–6, the post-review hardening pass, and periodic retention pruning (`0004_retention_indexes`, `internal/retention`) are implemented on `main` (prior baseline committed and pushed at `deb6eff` on `origin/main`).
 >
-> See [VERIFICATION.md](VERIFICATION.md) for the exact local verification snapshot and environment blockers (notably: Docker daemon unavailable, `k6`/`promtool` not installed, host Go 1.26.8 stdlib advisories).
+> See [VERIFICATION.md](VERIFICATION.md) for the exact verification snapshot.
 
 The slice definitions below remain the acceptance baseline. Each slice leaves the repository building and covered by its unit/integration/UI tests; the post-review hardening pass strengthens them further.
 
@@ -79,4 +79,4 @@ The slice definitions below remain the acceptance baseline. Each slice leaves th
 
 ## Continuation Note for a New Chat
 
-Implementation is complete in the working tree; do not re-scaffold. Preserve the user's local `.env` and pre-existing edits to `.env.example`, `compose.override.yaml`, `scripts/demo-seed.sh`, and `scripts/demo-burst.sh`. Ask before committing/pushing. Use [VERIFICATION.md](VERIFICATION.md) for the current test commands, observed results, and blocked checks, and [AGENTS.md](../AGENTS.md) for non-negotiable rules.
+Implementation is complete on `main`; do not re-scaffold. Preserve the user's local `.env` and ask before committing/pushing if not already authorized. Use [VERIFICATION.md](VERIFICATION.md) for current test commands and results, and [AGENTS.md](../AGENTS.md) for non-negotiable rules.

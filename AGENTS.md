@@ -2,10 +2,10 @@
 
 ## Current State and Authority
 
-This directory is currently a **documentation-only handoff**. When starting a new session here, follow the user's explicit request:
+RelayGrid is **implemented** across Slices 1–6, the post-review hardening pass, and periodic retention pruning. When starting a new session here, follow the user's explicit request:
 
-- If the user asks only to review, explain, or refine the specification, do **not** scaffold code, run containers, or install packages.
-- When the user explicitly authorizes implementation (for example, "implement Slice 1" or "build RelayGrid"), proceed slice-by-slice following [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
+- If the user asks only to review, explain, or refine specifications, do **not** modify source code, run containers, or install packages.
+- When the user authorizes code changes, keep diffs focused, preserve existing contracts, and follow the rules below.
 
 ## Read Before Implementation
 
@@ -43,4 +43,4 @@ Ask separately before:
 4. **Secret hygiene:** Never store or log plaintext API keys or webhook secrets. API keys use keyed `HMAC-SHA256` digests; webhook signing secrets (`whsec_...`) use `AES-256-GCM` encryption at rest (`RELAY_MASTER_KEY`). Never commit `.env`.
 5. **Immutable migrations & generated code:** Never edit an applied SQL migration; add a new sequential migration instead. Keep `sqlc` generated files cleanly regenerated from `internal/db/queries/`.
 6. **Honest verification:** Never weaken assertions, skip `-race`, or lower coverage gates to pass CI. Only report checks as passing if you ran them after your final edit and observed all cases pass.
-7. **Keep docs synchronized:** Update [README.md](README.md) (changing status from handoff to implemented) and the relevant `docs/*.md` files as slices are completed.
+7. **Keep docs synchronized:** Update [README.md](README.md) and the relevant `docs/*.md` files whenever contracts, configuration, schema, or verification status change.

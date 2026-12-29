@@ -1,6 +1,6 @@
 # RelayGrid
 
-> **Status:** Implemented across Slices 1–6 plus the reliability, security, operator-console, and operations hardening pass. See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the exact local verification snapshot and environment blockers. Local checks passed for `go vet`, `golangci-lint` (0 issues), `go test -race` (unit packages), sqlc/buf generated-code drift, `make build` (including `healthcheck`), frontend typecheck/lint/Vitest/build/audit, Playwright E2E (via cached Chromium), shell syntax, YAML parsing, `git diff --check`, and Compose config with local secrets. **Not run locally:** Docker-backed `testcontainers-go` integration tests, `docker compose up --build --wait`, image builds/Trivy scans, and `k6` load/chaos runs because the Docker daemon is unavailable on this host; `k6` and `promtool` are also not installed. `govulncheck` reports standard-library advisories in the host Go 1.26.8 toolchain fixed in newer 1.26 patch releases.
+> **Status:** Implemented across Slices 1–6, the reliability/security/operator-console/operations hardening pass, and periodic PostgreSQL retention pruning (`0004_retention_indexes`, `internal/retention`). Verified on 2026-12-29 with `go vet`, `golangci-lint` (0 issues), `go test -race` unit tests (**49.2%** unit-only non-generated coverage), real PostgreSQL 17.5 retention integration test (`testcontainers-go`), full Docker Compose stack boot (`15/15` healthy + `demo-burst` delivered), `grafana/k6` ingestion benchmarks, and live Console + Jaeger screenshots. `govulncheck` still reports standard-library advisories in host Go 1.26.8 fixed in newer Go 1.26 patch releases. See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the full verification matrix.
 
 **RelayGrid** is a standalone, multi-tenant **Transactional Outbox Relay & Reliable Webhook Delivery Engine** built in **Go 1.26** (`go.mod` targets `go 1.26.0`), **PostgreSQL 17**, **NATS JetStream**, **Redis 7**, **OpenTelemetry / Prometheus / Jaeger**, and an embedded **TypeScript + React 19** Operator Console.
 
@@ -14,6 +14,25 @@ Across this workspace, existing applications prove polyglot monolith design, sin
 4. Compiled systems/cloud-native infrastructure engineering in **Go**.
 
 `RelayGrid` closes all four gaps as an independent platform without modifying any existing repository.
+
+## Live Preview & Measured Performance
+
+Captured against the local Docker Compose stack (`relay-api`, 2× `relay-worker`, PostgreSQL 17, NATS JetStream, Redis 7, OTel Collector, Prometheus, Jaeger, and `mock-sink`) on a single-host Docker Desktop VM (3.5 GB RAM):
+
+### Operator Console (Real-Time SSE Tail & Delivery Controls)
+![RelayGrid Operator Console showing live SSE stream, KPIs, and deliveries](docs/assets/console-overview.png)
+
+### End-to-End Distributed Trace (Jaeger Waterfall)
+![Jaeger trace waterfall spanning relay-api, relay-worker, and mock-sink](docs/assets/jaeger-trace.png)
+
+### Ingestion Benchmark (`grafana/k6`, `tests/load/k6-ingest-dispatch.js`)
+
+| Run | Target Rate | Duration | Achieved Rate | Error Rate | Min | Median | p95 | p99 | Notes |
+|---|---|---|---|---|---|---|---|---|---|
+| Steady load | `100 RPS` | `15s` | **`100.0 req/s`** (`1,501/1,501` `202`) | `0.00%` | `2.20ms` | `9.58ms` | `24.03ms` | `41.95ms` | `0` dropped iterations while workers drained the prior burst |
+| Burst (saturated) | `1,000 RPS` | `20s` | **`337.1 req/s`** (`7,077/7,077` `202`) | `0.00%` | `13.37ms` | `1.11s` | `1.41s` | `1.61s` | Saturated at `400` VUs on the 3.5 GB single-host VM (`12,924` dropped iterations) |
+
+> Numbers reflect `POST /v1/events` inside the `relaygrid_default` Docker network with all 10 stack containers co-located on one laptop VM — not an isolated multi-node benchmark.
 
 ## Quick Start (Local Development & Demo)
 
@@ -70,6 +89,8 @@ make verify            # lint + test + vuln + web test/e2e + compose config
 | `WEBHOOK_DIAL_TIMEOUT` / `WEBHOOK_REQUEST_TIMEOUT` | Outbound webhook dial and total bounds (defaults `5s` / `10s`) |
 | `RETRY_BASE_DELAY` / `RETRY_MAX_DELAY` | Jittered retry backoff bounds (defaults `1s` / `60s`) |
 | `CB_FAILURE_THRESHOLD` / `CB_FAILURE_WINDOW` / `CB_COOLDOWN` | Circuit breaker tuning (defaults `5` failures in `60s`, `30s` cooldown) |
+| `RETENTION_ENABLED` / `RETENTION_INTERVAL` / `RETENTION_BATCH_SIZE` | Periodic PostgreSQL pruning toggle, interval, and per-batch limit (defaults `true`, `1h`, `1000`) |
+| `RETENTION_OUTBOX_MAX_AGE` / `RETENTION_ATTEMPTS_MAX_AGE` / `RETENTION_EVENTS_MAX_AGE` | Retention windows for published outbox rows (`168h`), delivered attempts (`720h`), and completed events (`720h`); unpublished/active/DLQ rows are preserved |
 | `NATS_STREAM` / `NATS_CONSUMER` | JetStream stream/durable consumer names (defaults `RELAY_EVENTS` / `relay-workers`) |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DATA_AND_API.md](docs/DATA_AND_API.md), and [docs/SECURITY.md](docs/SECURITY.md) for exact behavior, timeouts, retry rules, and security controls.
