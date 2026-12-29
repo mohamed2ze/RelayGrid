@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -54,5 +55,42 @@ func TestHub_FiltersAndBroadcasts(t *testing.T) {
 	cancelA() // idempotent
 	if len(counts) < 3 {
 		t.Fatalf("expected count callback updates, got %v", counts)
+	}
+}
+
+func TestHub_SubscriberCapsAndShutdown(t *testing.T) {
+	hub := newHub(nil, 3, 1)
+	ch1, cancel1, err := hub.SubscribeForCredential(Filter{}, "cred-a")
+	if err != nil {
+		t.Fatalf("expected first credential subscription to succeed: %v", err)
+	}
+	if _, _, err := hub.SubscribeForCredential(Filter{}, "cred-a"); !errors.Is(err, ErrCredentialLimit) {
+		t.Fatalf("expected per-credential limit, got %v", err)
+	}
+	_, cancelB, err := hub.SubscribeForCredential(Filter{}, "cred-b")
+	if err != nil {
+		t.Fatalf("expected second credential subscription: %v", err)
+	}
+	_, _, _ = hub.SubscribeForCredential(Filter{}, "cred-c")
+	if _, _, err := hub.SubscribeForCredential(Filter{}, "cred-d"); !errors.Is(err, ErrSubscriberLimit) {
+		t.Fatalf("expected global subscriber limit, got %v", err)
+	}
+
+	cancel1()
+	cancelB()
+	cancel1() // idempotent
+
+	hub.Close()
+	hub.Close()
+	select {
+	case _, ok := <-ch1:
+		if ok {
+			t.Fatal("expected closed channel after cancel")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for closed channel")
+	}
+	if _, _, err := hub.SubscribeForCredential(Filter{}, "cred-a"); !errors.Is(err, ErrHubClosed) {
+		t.Fatalf("expected ErrHubClosed after shutdown, got %v", err)
 	}
 }

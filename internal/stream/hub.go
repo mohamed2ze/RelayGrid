@@ -3,6 +3,7 @@ package stream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 
@@ -11,8 +12,17 @@ import (
 )
 
 const (
-	ChannelDeliveries = "relaygrid:stream:deliveries"
-	HeartbeatInterval = 15 * time.Second
+	ChannelDeliveries                  = "relaygrid:stream:deliveries"
+	HeartbeatInterval                  = 15 * time.Second
+	DefaultMaxSubscribers              = 256
+	DefaultMaxSubscribersPerCredential = 8
+	subscriberBuffer                   = 128
+)
+
+var (
+	ErrHubClosed       = errors.New("stream hub is closed")
+	ErrSubscriberLimit = errors.New("global SSE subscriber limit reached")
+	ErrCredentialLimit = errors.New("credential SSE subscriber limit reached")
 )
 
 // DeliveryUpdate is emitted by workers on every delivery state transition.
@@ -77,53 +87,139 @@ type subscriber struct {
 
 // Hub fans out Redis Pub/Sub delivery updates to connected SSE HTTP clients.
 type Hub struct {
-	mu      sync.RWMutex
-	subs    map[*subscriber]struct{}
-	onCount func(int)
+	mu               sync.RWMutex
+	subs             map[*subscriber]struct{}
+	perCredential    map[string]int
+	maxSubscribers   int
+	maxPerCredential int
+	closed           bool
+	onCount          func(int)
 }
 
 // NewHub constructs an SSE fan-out Hub. onCount (optional) tracks active subscriber count.
 func NewHub(onCount func(int)) *Hub {
+	return newHub(onCount, DefaultMaxSubscribers, DefaultMaxSubscribersPerCredential)
+}
+
+func newHub(onCount func(int), maxSubscribers, maxPerCredential int) *Hub {
+	if maxSubscribers <= 0 {
+		maxSubscribers = DefaultMaxSubscribers
+	}
+	if maxPerCredential <= 0 {
+		maxPerCredential = DefaultMaxSubscribersPerCredential
+	}
 	return &Hub{
-		subs:    make(map[*subscriber]struct{}),
-		onCount: onCount,
+		subs:             make(map[*subscriber]struct{}),
+		perCredential:    make(map[string]int),
+		maxSubscribers:   maxSubscribers,
+		maxPerCredential: maxPerCredential,
+		onCount:          onCount,
 	}
 }
 
-// Subscribe registers a bounded subscriber channel and returns an unsubscribe cleanup func.
+// Subscribe registers a subscriber without a credential bucket (used by tests and
+// trusted internal callers). Global subscriber limits and shutdown still apply.
 func (h *Hub) Subscribe(filter Filter) (<-chan DeliveryUpdate, func()) {
+	ch, cancel, err := h.subscribe(filter, "")
+	if err != nil {
+		closed := make(chan DeliveryUpdate)
+		close(closed)
+		return closed, func() {}
+	}
+	return ch, cancel
+}
+
+// SubscribeForCredential registers a bounded subscriber and enforces both global
+// and per-credential caps.
+func (h *Hub) SubscribeForCredential(filter Filter, credentialKey string) (<-chan DeliveryUpdate, func(), error) {
+	return h.subscribe(filter, credentialKey)
+}
+
+func (h *Hub) subscribe(filter Filter, credentialKey string) (<-chan DeliveryUpdate, func(), error) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil, nil, ErrHubClosed
+	}
+	if len(h.subs) >= h.maxSubscribers {
+		h.mu.Unlock()
+		return nil, nil, ErrSubscriberLimit
+	}
+	if credentialKey != "" && h.perCredential[credentialKey] >= h.maxPerCredential {
+		h.mu.Unlock()
+		return nil, nil, ErrCredentialLimit
+	}
+
 	sub := &subscriber{
 		filter: filter,
-		ch:     make(chan DeliveryUpdate, 128),
+		ch:     make(chan DeliveryUpdate, subscriberBuffer),
 	}
-	h.mu.Lock()
 	h.subs[sub] = struct{}{}
+	if credentialKey != "" {
+		h.perCredential[credentialKey]++
+	}
 	count := len(h.subs)
 	h.mu.Unlock()
-	if h.onCount != nil {
-		h.onCount(count)
-	}
+	h.notify(count)
 
 	var once sync.Once
 	cancel := func() {
 		once.Do(func() {
+			removed := false
+			count := 0
 			h.mu.Lock()
-			delete(h.subs, sub)
-			count := len(h.subs)
+			if _, ok := h.subs[sub]; ok {
+				delete(h.subs, sub)
+				if credentialKey != "" {
+					h.perCredential[credentialKey]--
+					if h.perCredential[credentialKey] <= 0 {
+						delete(h.perCredential, credentialKey)
+					}
+				}
+				close(sub.ch)
+				removed = true
+				count = len(h.subs)
+			}
 			h.mu.Unlock()
-			close(sub.ch)
-			if h.onCount != nil {
-				h.onCount(count)
+			if removed {
+				h.notify(count)
 			}
 		})
 	}
-	return sub.ch, cancel
+	return sub.ch, cancel, nil
+}
+
+// Close terminates all active subscriptions and rejects new subscribers. It is
+// safe to call multiple times and is intended for graceful server shutdown.
+func (h *Hub) Close() {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	h.closed = true
+	for sub := range h.subs {
+		delete(h.subs, sub)
+		close(sub.ch)
+	}
+	h.perCredential = make(map[string]int)
+	h.mu.Unlock()
+	h.notify(0)
+}
+
+func (h *Hub) notify(count int) {
+	if h.onCount != nil {
+		h.onCount(count)
+	}
 }
 
 // Broadcast delivers an update to all matching subscribers, dropping frames for slow consumers.
 func (h *Hub) Broadcast(update DeliveryUpdate) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
+	if h.closed {
+		return
+	}
 	for sub := range h.subs {
 		if !sub.filter.Matches(update) {
 			continue

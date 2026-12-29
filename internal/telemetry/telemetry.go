@@ -35,8 +35,15 @@ type Metrics struct {
 	SSEClients         prometheus.Gauge
 }
 
-// NewMetrics creates and registers RelayGrid metrics in an isolated Registry.
+// NewMetrics creates and registers all RelayGrid metrics in an isolated Registry.
 func NewMetrics() *Metrics {
+	return NewMetricsFor("all")
+}
+
+// NewMetricsFor creates metrics for a specific service role. All collectors remain
+// available on the returned struct, but only role-relevant collectors are exposed
+// through the Registry so each /metrics endpoint stays truthful for that process.
+func NewMetricsFor(service string) *Metrics {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(
 		collectors.NewGoCollector(),
@@ -93,19 +100,43 @@ func NewMetrics() *Metrics {
 		}),
 	}
 
-	reg.MustRegister(
-		m.IngestTotal,
-		m.IngestDuration,
-		m.OutboxPublished,
-		m.OutboxPublishErrs,
-		m.OutboxLagGauge,
-		m.DispatchTotal,
-		m.DispatchDuration,
-		m.CircuitTransitions,
-		m.DLQReplayed,
-		m.RedisDegraded,
-		m.SSEClients,
-	)
+	register := func(collectorsToRegister ...prometheus.Collector) {
+		reg.MustRegister(collectorsToRegister...)
+	}
+	switch service {
+	case "relay-api":
+		register(
+			m.IngestTotal,
+			m.IngestDuration,
+			m.DLQReplayed,
+			m.RedisDegraded,
+			m.SSEClients,
+		)
+	case "relay-worker":
+		register(
+			m.OutboxPublished,
+			m.OutboxPublishErrs,
+			m.OutboxLagGauge,
+			m.DispatchTotal,
+			m.DispatchDuration,
+			m.CircuitTransitions,
+			m.RedisDegraded,
+		)
+	default:
+		register(
+			m.IngestTotal,
+			m.IngestDuration,
+			m.OutboxPublished,
+			m.OutboxPublishErrs,
+			m.OutboxLagGauge,
+			m.DispatchTotal,
+			m.DispatchDuration,
+			m.CircuitTransitions,
+			m.DLQReplayed,
+			m.RedisDegraded,
+			m.SSEClients,
+		)
+	}
 	return m
 }
 

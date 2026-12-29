@@ -296,8 +296,12 @@ func (s *Service) Replay(ctx context.Context, in ReplayInput) (ReplayResult, err
 	for _, row := range selected {
 		ids = append(ids, row.ID)
 	}
-	if err := q.ResetDeliveryForReplay(ctx, ids); err != nil {
+	resetCount, err := q.ResetDeliveryForReplay(ctx, ids)
+	if err != nil {
 		return ReplayResult{}, fmt.Errorf("reset deliveries for replay: %w", err)
+	}
+	if resetCount != int64(len(selected)) {
+		return ReplayResult{}, fmt.Errorf("reset deliveries for replay: expected %d rows, reset %d", len(selected), resetCount)
 	}
 	for _, row := range selected {
 		outboxID, err := uuid.NewV7()
@@ -338,7 +342,12 @@ func (s *Service) GetStats(ctx context.Context, tenantID *uuid.UUID, redisDegrad
 	if err != nil {
 		return Stats{}, err
 	}
-	lag, err := s.queries.CountUnpublishedOutbox(ctx)
+	var lag int32
+	if tenantID != nil {
+		lag, err = s.queries.CountUnpublishedOutboxByTenant(ctx, *tenantID)
+	} else {
+		lag, err = s.queries.CountUnpublishedOutbox(ctx)
+	}
 	if err != nil {
 		return Stats{}, err
 	}

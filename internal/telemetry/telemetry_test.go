@@ -73,3 +73,32 @@ func TestMetricsHandler(t *testing.T) {
 		}
 	}
 }
+
+func TestMetricsFor_RoleScopedRegistry(t *testing.T) {
+	apiMetrics := NewMetricsFor("relay-api")
+	apiMetrics.IngestTotal.WithLabelValues("http", "accepted").Inc()
+	apiMetrics.DispatchTotal.WithLabelValues("SUCCEEDED").Inc()
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	apiMetrics.Handler().ServeHTTP(rec, req)
+	apiBody := rec.Body.String()
+	if !strings.Contains(apiBody, "relaygrid_ingest_events_total") {
+		t.Fatal("expected API metrics to include ingest metrics")
+	}
+	if strings.Contains(apiBody, "relaygrid_dispatch_attempts_total") {
+		t.Fatal("expected API metrics to omit worker dispatch metrics")
+	}
+
+	workerMetrics := NewMetricsFor("relay-worker")
+	workerMetrics.OutboxPublished.Inc()
+	workerMetrics.IngestTotal.WithLabelValues("http", "accepted").Inc()
+	rec = httptest.NewRecorder()
+	workerMetrics.Handler().ServeHTTP(rec, req)
+	workerBody := rec.Body.String()
+	if !strings.Contains(workerBody, "relaygrid_outbox_published_total") {
+		t.Fatal("expected worker metrics to include outbox metrics")
+	}
+	if strings.Contains(workerBody, "relaygrid_ingest_events_total") {
+		t.Fatal("expected worker metrics to omit API ingest metrics")
+	}
+}

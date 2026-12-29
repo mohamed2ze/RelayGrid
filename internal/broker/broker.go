@@ -9,8 +9,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
+
+var tracer = otel.Tracer("relaygrid/broker")
 
 const (
 	DefaultStreamName   = "RELAY_EVENTS"
@@ -130,7 +134,27 @@ func SubjectFor(tenantID uuid.UUID, eventType string) string {
 }
 
 // PublishOutbox publishes an outbox envelope with Nats-Msg-Id deduplication and W3C traceparent.
+// A broker publish span is created so ingest -> outbox -> broker -> worker -> HTTP forms one trace.
 func (c *Client) PublishOutbox(ctx context.Context, env Envelope) error {
+	// Honor an explicitly captured producer traceparent when the caller did not
+	// already restore it into ctx, then let the broker span extend that trace.
+	if env.Traceparent != "" && !trace.SpanContextFromContext(ctx).IsValid() {
+		carrier := propagation.MapCarrier{HeaderTraceparent: env.Traceparent}
+		ctx = otel.GetTextMapPropagator().Extract(ctx, carrier)
+	}
+	ctx, span := tracer.Start(ctx, "broker.PublishOutbox",
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "nats"),
+			attribute.String("messaging.destination.name", SubjectFor(env.TenantID, env.EventType)),
+			attribute.String("messaging.message.id", env.OutboxID.String()),
+			attribute.String("relaygrid.outbox_id", env.OutboxID.String()),
+			attribute.String("relaygrid.event_id", env.EventID.String()),
+			attribute.String("relaygrid.event_type", env.EventType),
+		),
+	)
+	defer span.End()
+
 	msg := nats.NewMsg(SubjectFor(env.TenantID, env.EventType))
 	msg.Header.Set(nats.MsgIdHdr, env.OutboxID.String())
 	msg.Header.Set(HeaderOutboxID, env.OutboxID.String())
@@ -149,9 +173,11 @@ func (c *Client) PublishOutbox(ctx context.Context, env Envelope) error {
 	if tp := carrier.Get(HeaderTraceparent); tp != "" {
 		msg.Header.Set(HeaderTraceparent, tp)
 	}
+	span.SetAttributes(attribute.String("messaging.message.traceparent", carrier.Get(HeaderTraceparent)))
 
 	_, err := c.JS.PublishMsg(msg, nats.Context(ctx))
 	if err != nil {
+		span.RecordError(err)
 		return fmt.Errorf("jetstream publish outbox %s: %w", env.OutboxID, err)
 	}
 	return nil
