@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,9 +17,12 @@ import (
 	"github.com/mohamed2ze/RelayGrid/internal/crypto"
 )
 
+const maxSecretFileBytes = 8192
+
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
-		fmt.Fprintf(os.Stderr, "relayctl error: %v\n", err)
+		message := redactString(err.Error(), os.Getenv("RELAYGRID_TOKEN"), os.Getenv("RELAYGRID_SIGNING_SECRET"))
+		fmt.Fprintf(os.Stderr, "relayctl error: %s\n", message)
 		os.Exit(1)
 	}
 }
@@ -52,8 +57,9 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, `RelayGrid CLI (relayctl)
 
 Environment:
-  RELAYGRID_URL      API base URL (default: http://localhost:8080)
-  RELAYGRID_TOKEN    Bearer API key or admin token
+  RELAYGRID_URL              API base URL (default: http://localhost:8080; HTTPS required except loopback)
+  RELAYGRID_TOKEN            Bearer API key or admin token
+  RELAYGRID_SIGNING_SECRET   Default signing secret for verify-signature
 
 Commands:
   tenant create --name <name>
@@ -62,16 +68,68 @@ Commands:
   event publish --type <event.type> --key <idempotency-key> --data '<json>'
   dlq list [--endpoint <id>] [--event-type <type>] [--limit 50]
   dlq replay [--endpoint <id>] [--event-type <type>] [--delivery <id>] [--limit 100]
-  verify-signature --secret <whsec_...> --header <sig-header> --body-file <path> [--max-skew 5m]`)
+  verify-signature [--secret <whsec_...> | --secret-file <path|-> | --secret-stdin]
+                   --header <sig-header> --body-file <path> [--max-skew 5m]`)
 }
 
-func apiConfig() (baseURL, token string) {
-	baseURL = strings.TrimRight(os.Getenv("RELAYGRID_URL"), "/")
+func apiConfig() (baseURL, token string, err error) {
+	baseURL = strings.TrimRight(strings.TrimSpace(os.Getenv("RELAYGRID_URL")), "/")
 	if baseURL == "" {
 		baseURL = "http://localhost:8080"
 	}
+	if err := validateAPIBaseURL(baseURL); err != nil {
+		return "", "", err
+	}
 	token = strings.TrimSpace(os.Getenv("RELAYGRID_TOKEN"))
-	return baseURL, token
+	return baseURL, token, nil
+}
+
+func validateAPIBaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return errors.New("RELAYGRID_URL must be a valid absolute URL")
+	}
+	if u.User != nil {
+		return errors.New("RELAYGRID_URL must not contain embedded credentials")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("RELAYGRID_URL must not contain a query or fragment")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+		return nil
+	case "http":
+		if isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return errors.New("RELAYGRID_URL must use HTTPS for non-loopback hosts")
+	default:
+		return errors.New("RELAYGRID_URL scheme must be http or https")
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func redactString(value string, secrets ...string) string {
+	out := value
+	for _, secret := range secrets {
+		secret = strings.TrimSpace(secret)
+		if len(secret) < 4 {
+			continue
+		}
+		out = strings.ReplaceAll(out, secret, "[REDACTED]")
+	}
+	return out
 }
 
 func doJSON(method, fullURL, token string, headers map[string]string, body any, out io.Writer) error {
@@ -99,18 +157,18 @@ func doJSON(method, fullURL, token string, headers map[string]string, body any, 
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return errors.New(redactString(err.Error(), token))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
-		return err
+		return errors.New(redactString(err.Error(), token))
 	}
 	var pretty bytes.Buffer
 	if json.Indent(&pretty, respBody, "", "  ") == nil {
-		_, _ = fmt.Fprintln(out, pretty.String())
+		_, _ = fmt.Fprintln(out, redactString(pretty.String(), token))
 	} else {
-		_, _ = fmt.Fprintln(out, string(respBody))
+		_, _ = fmt.Fprintln(out, redactString(string(respBody), token))
 	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("request failed with HTTP %d", resp.StatusCode)
@@ -130,7 +188,10 @@ func cmdTenant(args []string, out io.Writer) error {
 	if *name == "" {
 		return fmt.Errorf("--name is required")
 	}
-	base, token := apiConfig()
+	base, token, err := apiConfig()
+	if err != nil {
+		return err
+	}
 	return doJSON(http.MethodPost, base+"/v1/tenants", token, nil, map[string]string{"name": *name}, out)
 }
 
@@ -147,7 +208,10 @@ func cmdKey(args []string, out io.Writer) error {
 	if *tenant == "" {
 		return fmt.Errorf("--tenant is required")
 	}
-	base, token := apiConfig()
+	base, token, err := apiConfig()
+	if err != nil {
+		return err
+	}
 	u := fmt.Sprintf("%s/v1/tenants/%s/keys", base, url.PathEscape(*tenant))
 	return doJSON(http.MethodPost, u, token, nil, map[string]string{"scope": *scope}, out)
 }
@@ -186,7 +250,10 @@ func cmdEndpoint(args []string, out io.Writer) error {
 	if *tenant != "" {
 		payload["tenant_id"] = *tenant
 	}
-	base, token := apiConfig()
+	base, token, err := apiConfig()
+	if err != nil {
+		return err
+	}
 	return doJSON(http.MethodPost, base+"/v1/endpoints", token, nil, payload, out)
 }
 
@@ -207,7 +274,10 @@ func cmdEvent(args []string, out io.Writer) error {
 	if !json.Valid([]byte(*data)) {
 		return fmt.Errorf("--data must be valid JSON")
 	}
-	base, token := apiConfig()
+	base, token, err := apiConfig()
+	if err != nil {
+		return err
+	}
 	body := map[string]any{
 		"event_type": *evType,
 		"payload":    json.RawMessage(*data),
@@ -219,7 +289,10 @@ func cmdDLQ(args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: relayctl dlq <list|replay>")
 	}
-	base, token := apiConfig()
+	base, token, err := apiConfig()
+	if err != nil {
+		return err
+	}
 	switch args[0] {
 	case "list":
 		fs := flag.NewFlagSet("dlq list", flag.ContinueOnError)
@@ -265,25 +338,108 @@ func cmdDLQ(args []string, out io.Writer) error {
 
 func cmdVerifySignature(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("verify-signature", flag.ContinueOnError)
-	secret := fs.String("secret", "", "whsec_ signing secret")
+	secret := fs.String("secret", "", "whsec_ signing secret (prefer --secret-file, env, or stdin)")
+	secretFile := fs.String("secret-file", "", "path to file containing signing secret (use - for stdin)")
+	secretStdin := fs.Bool("secret-stdin", false, "read signing secret from stdin")
 	header := fs.String("header", "", "X-Relay-Signature header value")
 	bodyFile := fs.String("body-file", "", "path to raw webhook payload file")
 	maxSkew := fs.Duration("max-skew", crypto.DefaultMaxSkew, "maximum timestamp skew")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *secret == "" || *header == "" || *bodyFile == "" {
-		return fmt.Errorf("--secret, --header, and --body-file are required")
+	set := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	resolvedSecret, err := resolveSigningSecret(*secret, *secretFile, *secretStdin, set, os.Stdin)
+	if err != nil {
+		return err
+	}
+	if *header == "" || *bodyFile == "" {
+		return errors.New("--header and --body-file are required")
 	}
 	raw, err := os.ReadFile(*bodyFile)
 	if err != nil {
 		return err
 	}
-	if err := crypto.VerifyWebhookSignature(*secret, *header, raw, time.Now(), *maxSkew); err != nil {
-		return err
+	if err := crypto.VerifyWebhookSignature(resolvedSecret, *header, raw, time.Now(), *maxSkew); err != nil {
+		return errors.New(redactString(err.Error(), resolvedSecret))
 	}
 	if _, err := fmt.Fprintln(out, "signature valid"); err != nil {
 		return err
 	}
 	return nil
+}
+
+func resolveSigningSecret(flagSecret, secretFile string, secretStdin bool, set map[string]bool, stdin io.Reader) (string, error) {
+	secret := strings.TrimSpace(flagSecret)
+	filePath := strings.TrimSpace(secretFile)
+	explicit := 0
+	if set["secret"] && secret != "" {
+		explicit++
+	}
+	if set["secret-file"] && filePath != "" {
+		explicit++
+	}
+	if set["secret-stdin"] && secretStdin {
+		explicit++
+	}
+	if explicit > 1 {
+		return "", errors.New("specify only one of --secret, --secret-file, or --secret-stdin")
+	}
+
+	var raw []byte
+	var err error
+	switch {
+	case explicit == 1 && secret != "":
+		return secret, nil
+	case explicit == 1 && filePath != "":
+		if filePath == "-" {
+			raw, err = readLimitedSecret(stdin, "stdin")
+		} else {
+			raw, err = readLimitedSecretFile(filePath)
+		}
+		if err != nil {
+			return "", err
+		}
+	case explicit == 1 && secretStdin:
+		raw, err = readLimitedSecret(stdin, "stdin")
+		if err != nil {
+			return "", err
+		}
+	default:
+		envSecret := strings.TrimSpace(os.Getenv("RELAYGRID_SIGNING_SECRET"))
+		if envSecret == "" {
+			return "", errors.New("signing secret is required via --secret-file, --secret-stdin, RELAYGRID_SIGNING_SECRET, or --secret")
+		}
+		return envSecret, nil
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "", errors.New("signing secret source was empty")
+	}
+	return trimmed, nil
+}
+
+func readLimitedSecretFile(path string) ([]byte, error) {
+	//nolint:gosec // --secret-file intentionally reads a caller-supplied path; contents are capped.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read secret file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	return readLimitedSecret(f, "secret file")
+}
+
+func readLimitedSecret(r io.Reader, label string) ([]byte, error) {
+	if r == nil {
+		return nil, fmt.Errorf("%s is unavailable", label)
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, maxSecretFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", label, err)
+	}
+	if len(raw) > maxSecretFileBytes {
+		return nil, fmt.Errorf("%s exceeds %d bytes", label, maxSecretFileBytes)
+	}
+	return raw, nil
 }

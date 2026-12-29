@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/redis/go-redis/v9"
 	"github.com/mohamed2ze/RelayGrid/internal/api"
 	"github.com/mohamed2ze/RelayGrid/internal/auth"
 	"github.com/mohamed2ze/RelayGrid/internal/broker"
@@ -32,6 +31,7 @@ import (
 	"github.com/mohamed2ze/RelayGrid/internal/telemetry"
 	"github.com/mohamed2ze/RelayGrid/migrations"
 	"github.com/mohamed2ze/RelayGrid/web"
+	"github.com/redis/go-redis/v9"
 )
 
 func main() {
@@ -56,7 +56,7 @@ func main() {
 		}()
 	}
 
-	metrics := telemetry.NewMetrics()
+	metrics := telemetry.NewMetricsFor("relay-api")
 	vault, err := crypto.NewVault(cfg.MasterKey)
 	if err != nil {
 		logger.Error("vault init failed", "err", err)
@@ -68,7 +68,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	poolCfg, err := config.NewPGXPoolConfig(cfg.DatabaseURL)
+	if err != nil {
+		logger.Error("postgres pool config failed", "err", err)
+		os.Exit(1)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		logger.Error("postgres pool creation failed", "err", err)
 		os.Exit(1)
@@ -128,7 +133,11 @@ func main() {
 	hub := stream.NewHub(func(n int) {
 		metrics.SSEClients.Set(float64(n))
 	})
-	go hub.RunRedisListener(ctx, rdb)
+	hubDone := make(chan struct{})
+	go func() {
+		defer close(hubDone)
+		hub.RunRedisListener(ctx, rdb)
+	}()
 
 	guard := ssrf.Guard{AllowPrivateSinks: cfg.AllowPrivateSinks}
 	authSvc := auth.NewAuthenticator(hasher, cfg.AdminToken, store.NewAPIKeyStore(db.New(pool)))
@@ -143,19 +152,23 @@ func main() {
 	}
 
 	router := api.NewRouter(api.Dependencies{
-		Pool:               pool,
-		Broker:             natsClient,
-		Circuit:            coord,
-		Auth:               authSvc,
-		Ingest:             ingestSvc,
-		Control:            controlSvc,
-		DLQ:                dlqSvc,
-		Hub:                hub,
-		Metrics:            metrics,
-		Logger:             logger,
-		ConsoleFS:          distFS,
-		MockSinkControlURL: cfg.MockSinkControlURL,
-		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
+		Pool:                 pool,
+		Broker:               natsClient,
+		Circuit:              coord,
+		Auth:                 authSvc,
+		Ingest:               ingestSvc,
+		Control:              controlSvc,
+		DLQ:                  dlqSvc,
+		Hub:                  hub,
+		Metrics:              metrics,
+		Logger:               logger,
+		ConsoleFS:            distFS,
+		JaegerBaseURL:        cfg.JaegerBaseURL,
+		MockSinkControlURL:   cfg.MockSinkControlURL,
+		MockSinkControlToken: cfg.MockSinkControlToken,
+		CORSAllowedOrigins:   cfg.CORSAllowedOrigins,
+		RateLimitRPS:         cfg.RateLimitRPS,
+		RateLimitBurst:       cfg.RateLimitBurst,
 	})
 
 	httpSrv := &http.Server{
@@ -191,9 +204,18 @@ func main() {
 
 	<-ctx.Done()
 	logger.Info("relay-api shutting down gracefully")
+	// Close SSE subscribers first so long-lived stream handlers exit before
+	// http.Server.Shutdown waits for active requests to drain.
+	hub.Close()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	_ = httpSrv.Shutdown(shutCtx)
+	cancel()
+
+	select {
+	case <-hubDone:
+	case <-time.After(2 * time.Second):
+		logger.Warn("stream listener did not stop before timeout")
+	}
 
 	grpcDone := make(chan struct{})
 	go func() {

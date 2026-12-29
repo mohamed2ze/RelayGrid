@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -110,6 +112,40 @@ func main() {
 	}
 
 	state := newSinkState(os.Getenv("MOCK_SINK_SECRET"))
+	controlToken := strings.TrimSpace(os.Getenv("MOCK_SINK_CONTROL_TOKEN"))
+	if controlToken == "" {
+		logger.Warn("MOCK_SINK_CONTROL_TOKEN is empty; /control endpoints are disabled")
+	}
+	handler := newHandler(state, controlToken, logger)
+
+	addr := envOr("MOCK_SINK_ADDR", ":9090")
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           otelhttp.NewHandler(handler, "mock-sink"),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      20 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	go func() {
+		logger.Info("mock-sink listening", "addr", addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("mock-sink server failed", "err", err)
+			os.Exit(1)
+		}
+	}()
+
+	<-ctx.Done()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutCtx)
+}
+
+func newHandler(state *sinkState, controlToken string, logger *slog.Logger) http.Handler {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -176,7 +212,11 @@ func main() {
 		})
 	})
 
-	mux.HandleFunc("GET /control/status", func(w http.ResponseWriter, _ *http.Request) {
+	control := func(h http.HandlerFunc) http.Handler {
+		return requireControlToken(controlToken, h)
+	}
+
+	mux.Handle("GET /control/status", control(func(w http.ResponseWriter, _ *http.Request) {
 		mode, delay, total, events := state.snapshot()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"mode":          mode,
@@ -184,9 +224,9 @@ func main() {
 			"total_counter": total,
 			"events":        events,
 		})
-	})
+	}))
 
-	mux.HandleFunc("POST /control/mode", func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /control/mode", control(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Mode    string `json:"mode"`
 			DelayMs int    `json:"delay_ms"`
@@ -206,9 +246,9 @@ func main() {
 			"delay_ms":      delay.Milliseconds(),
 			"total_counter": total,
 		})
-	})
+	}))
 
-	mux.HandleFunc("POST /control/secret", func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /control/secret", control(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Secret string `json:"secret"`
 		}
@@ -220,39 +260,54 @@ func main() {
 		state.secret = strings.TrimSpace(req.Secret)
 		state.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
-	})
+	}))
 
-	mux.HandleFunc("POST /control/reset", func(w http.ResponseWriter, _ *http.Request) {
+	mux.Handle("POST /control/reset", control(func(w http.ResponseWriter, _ *http.Request) {
 		state.mu.Lock()
 		state.events = nil
 		state.counter = 0
 		state.mode = modeHealthy
 		state.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]string{"status": "reset"})
-	})
+	}))
 
-	addr := envOr("MOCK_SINK_ADDR", ":9090")
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           otelhttp.NewHandler(mux, "mock-sink"),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      20 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
+	return mux
+}
 
-	go func() {
-		logger.Info("mock-sink listening", "addr", addr)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("mock-sink server failed", "err", err)
-			os.Exit(1)
+func requireControlToken(expected string, next http.Handler) http.Handler {
+	expected = strings.TrimSpace(expected)
+	expectedDigest := sha256.Sum256([]byte(expected))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if expected == "" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
 		}
-	}()
+		token, ok := extractBearer(r.Header.Get("Authorization"))
+		if !ok {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		providedDigest := sha256.Sum256([]byte(token))
+		if subtle.ConstantTimeCompare(providedDigest[:], expectedDigest[:]) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
-	<-ctx.Done()
-	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(shutCtx)
+func extractBearer(header string) (string, bool) {
+	scheme, token, ok := strings.Cut(header, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return "", false
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", false
+	}
+	return token, true
 }
 
 func envOr(k, fallback string) string {
