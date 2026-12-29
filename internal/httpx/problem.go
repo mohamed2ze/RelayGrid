@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -47,7 +48,8 @@ func WriteJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-// TraceIDFromRequest returns the active W3C trace ID if present.
+// TraceIDFromRequest returns the active W3C trace ID if present, falling back to
+// a syntactically valid inbound traceparent header for error correlation.
 func TraceIDFromRequest(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -55,6 +57,15 @@ func TraceIDFromRequest(r *http.Request) string {
 	sc := trace.SpanContextFromContext(r.Context())
 	if sc.IsValid() {
 		return sc.TraceID().String()
+	}
+	parts := strings.Split(strings.TrimSpace(r.Header.Get("traceparent")), "-")
+	if len(parts) == 4 && len(parts[0]) == 2 && len(parts[1]) == 32 && len(parts[2]) == 16 && len(parts[3]) == 2 {
+		if _, err := hex.DecodeString(parts[0] + parts[1] + parts[2] + parts[3]); err == nil {
+			traceID := strings.ToLower(parts[1])
+			if strings.Trim(traceID, "0") != "" {
+				return traceID
+			}
+		}
 	}
 	return ""
 }

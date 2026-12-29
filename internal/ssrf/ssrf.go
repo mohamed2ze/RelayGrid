@@ -9,9 +9,11 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -37,6 +39,7 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("172.16.0.0/12"),
 	netip.MustParsePrefix("192.0.0.0/24"),
 	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
 	netip.MustParsePrefix("192.168.0.0/16"),
 	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("198.51.100.0/24"),
@@ -46,10 +49,17 @@ var blockedPrefixes = []netip.Prefix{
 	// IPv6 non-global / special ranges
 	netip.MustParsePrefix("::/128"),
 	netip.MustParsePrefix("::1/128"),
+	// IPv4-compatible, NAT64, 6to4, Teredo, discard-only, and documentation prefixes.
+	netip.MustParsePrefix("::/96"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
 	netip.MustParsePrefix("fc00::/7"),
 	netip.MustParsePrefix("fe80::/10"),
 	netip.MustParsePrefix("ff00::/8"),
-	netip.MustParsePrefix("2001:db8::/32"),
 }
 
 // Guard enforces registration-time and dial-time SSRF controls.
@@ -134,7 +144,7 @@ func (g Guard) ValidateResolvedHost(ctx context.Context, rawURL string) error {
 // IsBlockedAddr returns true when addr is loopback, private, link-local, CGNAT,
 // multicast, unspecified, reserved, or an IPv4-mapped IPv6 wrapper around one.
 func IsBlockedAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	unmapped := addr.Unmap()
@@ -210,7 +220,15 @@ func (g Guard) NewHTTPClient(dialTimeout, totalTimeout time.Duration) *http.Clie
 	}
 }
 
+var (
+	ansiCSI   = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	ansiOSC   = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	ansiOther = regexp.MustCompile(`\x1b[@-_]`)
+)
+
 // ReadSnippet caps response reading to 64 KiB and returns a sanitized snippet <= 4 KiB.
+// Control characters and ANSI escape sequences are stripped before UTF-8 truncation so
+// multibyte runes are never split and untrusted terminal output cannot reach operators.
 func ReadSnippet(r io.Reader) (string, error) {
 	if r == nil {
 		return "", nil
@@ -219,8 +237,35 @@ func ReadSnippet(r io.Reader) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(data) > MaxResponseSnippetBytes {
-		data = data[:MaxResponseSnippetBytes]
+	text := strings.ToValidUTF8(string(data), "\uFFFD")
+	text = ansiOSC.ReplaceAllString(text, "")
+	text = ansiCSI.ReplaceAllString(text, "")
+	text = ansiOther.ReplaceAllString(text, "")
+
+	var b strings.Builder
+	b.Grow(min(len(text), MaxResponseSnippetBytes))
+	for _, r := range text {
+		switch {
+		case r == '\x7f':
+			continue
+		case r < 0x20:
+			switch r {
+			case '\n', '\r', '\t':
+				b.WriteByte(' ')
+			}
+			continue
+		default:
+			b.WriteRune(r)
+		}
 	}
-	return strings.ToValidUTF8(strings.ReplaceAll(string(data), "\x00", ""), ""), nil
+
+	out := b.String()
+	if len(out) > MaxResponseSnippetBytes {
+		truncated := out[:MaxResponseSnippetBytes]
+		for len(truncated) > 0 && !utf8.ValidString(truncated) {
+			truncated = truncated[:len(truncated)-1]
+		}
+		out = truncated
+	}
+	return out, nil
 }

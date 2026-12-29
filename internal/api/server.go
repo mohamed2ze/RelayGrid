@@ -9,11 +9,11 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mohamed2ze/RelayGrid/internal/auth"
@@ -29,31 +29,43 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
+const defaultJaegerBaseURL = "http://127.0.0.1:16686"
+
 // Dependencies groups all services wired into the HTTP API server.
 type Dependencies struct {
-	Pool               *pgxpool.Pool
-	Broker             *broker.Client
-	Circuit            *circuit.Coordinator
-	Auth               *auth.Authenticator
-	Ingest             *ingest.Service
-	Control            *control.Service
-	DLQ                *dlq.Service
-	Hub                *stream.Hub
-	Metrics            *telemetry.Metrics
-	Logger             *slog.Logger
-	ConsoleFS          fs.FS
-	MockSinkControlURL string
-	CORSAllowedOrigins []string
+	Pool                 *pgxpool.Pool
+	Broker               *broker.Client
+	Circuit              *circuit.Coordinator
+	Auth                 *auth.Authenticator
+	Ingest               *ingest.Service
+	Control              *control.Service
+	DLQ                  *dlq.Service
+	Hub                  *stream.Hub
+	Metrics              *telemetry.Metrics
+	Logger               *slog.Logger
+	ConsoleFS            fs.FS
+	JaegerBaseURL        string
+	MockSinkControlURL   string
+	MockSinkControlToken string
+	CORSAllowedOrigins   []string
+	RateLimitRPS         int
+	RateLimitBurst       int
 }
 
 // NewRouter builds the full RelayGrid HTTP router (REST + SSE + metrics + health + SPA).
 func NewRouter(d Dependencies) http.Handler {
 	r := chi.NewRouter()
-	r.Use(middleware.Recoverer)
 	r.Use(httpx.SecurityHeaders)
+	if d.Logger != nil {
+		r.Use(accessLogMiddleware(d.Logger))
+	}
+	r.Use(recoverMiddleware(d.Logger))
 	if len(d.CORSAllowedOrigins) > 0 {
 		r.Use(corsMiddleware(d.CORSAllowedOrigins))
 	}
+	limiter := newRateLimiter(d.RateLimitRPS, d.RateLimitBurst)
+	r.Use(rateLimitMiddleware(limiter))
+	r.Use(routeTimeoutMiddleware())
 
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -66,6 +78,41 @@ func NewRouter(d Dependencies) http.Handler {
 	}
 
 	r.Route("/v1", func(v1 chi.Router) {
+		anyScope := []string{auth.ScopeIngest, auth.ScopeManage, auth.ScopeRead}
+
+		v1.With(d.Auth.Require(true, anyScope...)).Get("/me", func(w http.ResponseWriter, r *http.Request) {
+			p, _ := auth.PrincipalFromContext(r.Context())
+			tenantID := ""
+			if !p.IsAdmin {
+				tenantID = p.TenantID.String()
+			}
+			scopes := []string{p.Scope}
+			if p.Scope == "" {
+				scopes = []string{}
+			}
+			httpx.WriteJSON(w, http.StatusOK, struct {
+				IsAdmin      bool     `json:"is_admin"`
+				Scopes       []string `json:"scopes"`
+				TenantID     string   `json:"tenant_id"`
+				ChaosEnabled bool     `json:"chaos_enabled"`
+			}{
+				IsAdmin:      p.IsAdmin,
+				Scopes:       scopes,
+				TenantID:     tenantID,
+				ChaosEnabled: p.IsAdmin && d.MockSinkControlURL != "",
+			})
+		})
+
+		v1.With(d.Auth.Require(true, anyScope...)).Get("/config", func(w http.ResponseWriter, r *http.Request) {
+			jaegerBase := strings.TrimRight(strings.TrimSpace(d.JaegerBaseURL), "/")
+			if jaegerBase == "" {
+				jaegerBase = defaultJaegerBaseURL
+			}
+			httpx.WriteJSON(w, http.StatusOK, struct {
+				JaegerBaseURL string `json:"jaeger_base_url"`
+			}{JaegerBaseURL: jaegerBase})
+		})
+
 		// Tenant ingestion (ingest scope; admin may also pass X-Tenant-Id for operator testing).
 		v1.With(d.Auth.Require(true, auth.ScopeIngest)).Post("/events", func(w http.ResponseWriter, r *http.Request) {
 			handlePublishEvent(w, r, d.Ingest)
@@ -309,6 +356,7 @@ func NewRouter(d Dependencies) http.Handler {
 		v1.With(d.Auth.Require(true, auth.ScopeManage)).Post("/dlq/replay", func(w http.ResponseWriter, r *http.Request) {
 			p, _ := auth.PrincipalFromContext(r.Context())
 			var req struct {
+				TenantID   string `json:"tenant_id"`
 				DeliveryID string `json:"delivery_id"`
 				EndpointID string `json:"endpoint_id"`
 				EventType  string `json:"event_type"`
@@ -321,9 +369,35 @@ func NewRouter(d Dependencies) http.Handler {
 				return
 			}
 			in := dlq.ReplayInput{EventType: strings.TrimSpace(req.EventType), Limit: req.Limit}
+			rawTenant := strings.TrimSpace(req.TenantID)
 			if !p.IsAdmin {
+				if rawTenant != "" {
+					tid, parseErr := uuid.Parse(rawTenant)
+					if parseErr != nil {
+						httpx.WriteProblem(w, r, http.StatusBadRequest, "INVALID_TENANT_ID", "Invalid tenant_id", "")
+						return
+					}
+					if tid != p.TenantID {
+						httpx.WriteProblem(w, r, http.StatusForbidden, "TENANT_FORBIDDEN", "Cannot replay deliveries for another tenant", "")
+						return
+					}
+				}
 				tid := p.TenantID
 				in.TenantID = &tid
+			} else if rawTenant != "" {
+				tid, parseErr := uuid.Parse(rawTenant)
+				if parseErr != nil {
+					httpx.WriteProblem(w, r, http.StatusBadRequest, "INVALID_TENANT_ID", "Invalid tenant_id", "")
+					return
+				}
+				in.TenantID = &tid
+			} else if strings.TrimSpace(req.DeliveryID) == "" {
+				httpx.WriteProblem(w, r, http.StatusBadRequest, "TENANT_REQUIRED", "Admin bulk replay requires tenant_id", "")
+				return
+			}
+			if req.Limit < 0 {
+				httpx.WriteProblem(w, r, http.StatusBadRequest, "INVALID_LIMIT", "limit must be a positive integer", "")
+				return
 			}
 			if req.DeliveryID != "" {
 				id, err := uuid.Parse(req.DeliveryID)
@@ -366,10 +440,9 @@ func NewRouter(d Dependencies) http.Handler {
 		})
 		v1.With(d.Auth.Require(true, auth.ScopeManage, auth.ScopeRead)).Get("/stats", func(w http.ResponseWriter, r *http.Request) {
 			p, _ := auth.PrincipalFromContext(r.Context())
-			var tid *uuid.UUID
-			if !p.IsAdmin {
-				id := p.TenantID
-				tid = &id
+			tid, ok := scopedTenantFilter(w, r, p)
+			if !ok {
+				return
 			}
 			degraded := false
 			if d.Circuit != nil {
@@ -392,18 +465,30 @@ func NewRouter(d Dependencies) http.Handler {
 		if d.MockSinkControlURL != "" {
 			v1.Group(func(chaos chi.Router) {
 				chaos.Use(d.Auth.Require(true))
-				chaos.Get("/chaos/status", proxyChaos(d.MockSinkControlURL, http.MethodGet, "/control/status"))
-				chaos.Post("/chaos/mode", proxyChaos(d.MockSinkControlURL, http.MethodPost, "/control/mode"))
-				chaos.Post("/chaos/reset", proxyChaos(d.MockSinkControlURL, http.MethodPost, "/control/reset"))
+				chaos.Get("/chaos/status", proxyChaos(d.MockSinkControlURL, d.MockSinkControlToken, http.MethodGet, "/control/status"))
+				chaos.Post("/chaos/mode", proxyChaos(d.MockSinkControlURL, d.MockSinkControlToken, http.MethodPost, "/control/mode"))
+				chaos.Post("/chaos/reset", proxyChaos(d.MockSinkControlURL, d.MockSinkControlToken, http.MethodPost, "/control/reset"))
 			})
 		}
 	})
 
-	if d.ConsoleFS != nil {
-		r.NotFound(spaHandler(d.ConsoleFS))
+	notFound := func(w http.ResponseWriter, r *http.Request) {
+		if d.ConsoleFS != nil && !isAPIPath(r.URL.Path) {
+			spaHandler(d.ConsoleFS).ServeHTTP(w, r)
+			return
+		}
+		httpx.WriteProblem(w, r, http.StatusNotFound, "NOT_FOUND", "Endpoint not found", "")
 	}
+	r.NotFound(notFound)
+	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteProblem(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed", "")
+	})
 
 	return otelhttp.NewHandler(r, "relay-api")
+}
+
+func isAPIPath(path string) bool {
+	return path == "/v1" || strings.HasPrefix(path, "/v1/")
 }
 
 func handleReadyz(w http.ResponseWriter, r *http.Request, d Dependencies) {
@@ -422,15 +507,18 @@ func handleReadyz(w http.ResponseWriter, r *http.Request, d Dependencies) {
 		checks["postgres"] = "ok"
 	}
 
-	if d.Broker != nil {
-		if err := d.Broker.Ping(); err != nil {
-			checks["nats"] = "degraded"
-			if status == "ready" {
-				status = "degraded"
-			}
-		} else {
-			checks["nats"] = "ok"
+	if d.Broker == nil {
+		checks["nats"] = "unavailable"
+		if status == "ready" {
+			status = "degraded"
 		}
+	} else if err := d.Broker.Ping(); err != nil {
+		checks["nats"] = "degraded"
+		if status == "ready" {
+			status = "degraded"
+		}
+	} else {
+		checks["nats"] = "ok"
 	}
 
 	if d.Circuit != nil {
@@ -481,7 +569,7 @@ func handlePublishEvent(w http.ResponseWriter, r *http.Request, svc *ingest.Serv
 		IdempotencyKey: idemKey,
 		EventType:      strings.TrimSpace(req.EventType),
 		Payload:        req.Payload,
-		Traceparent:    r.Header.Get("traceparent"),
+		Traceparent:    telemetry.InjectTraceparent(r.Context()),
 	}, "http")
 	if err != nil {
 		switch {
@@ -551,10 +639,12 @@ func handleListDeliveries(w http.ResponseWriter, r *http.Request, svc *dlq.Servi
 		filter.To = &t
 	}
 	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
-		var n int
-		if err := json.Unmarshal([]byte(rawLimit), &n); err == nil {
-			filter.Limit = n
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 || n > 200 {
+			httpx.WriteProblem(w, r, http.StatusBadRequest, "INVALID_LIMIT", "limit must be an integer between 1 and 200", "")
+			return
 		}
+		filter.Limit = n
 	}
 
 	res, err := svc.List(r.Context(), filter)
@@ -575,6 +665,10 @@ func handleSSEStream(w http.ResponseWriter, r *http.Request, hub *stream.Hub) {
 		httpx.WriteProblem(w, r, http.StatusInternalServerError, "STREAM_UNSUPPORTED", "Streaming unsupported", "")
 		return
 	}
+	if hub == nil {
+		httpx.WriteProblem(w, r, http.StatusServiceUnavailable, "STREAM_UNAVAILABLE", "Delivery stream unavailable", "")
+		return
+	}
 	p, _ := auth.PrincipalFromContext(r.Context())
 	tenantID, valid := scopedTenantFilter(w, r, p)
 	if !valid {
@@ -590,13 +684,23 @@ func handleSSEStream(w http.ResponseWriter, r *http.Request, hub *stream.Hub) {
 		epID = &parsed
 	}
 
+	ch, cancel, err := hub.SubscribeForCredential(stream.Filter{TenantID: tenantID, EndpointID: epID}, credentialKey(r.Header.Get("Authorization")))
+	if err != nil {
+		switch {
+		case errors.Is(err, stream.ErrCredentialLimit), errors.Is(err, stream.ErrSubscriberLimit):
+			w.Header().Set("Retry-After", "5")
+			httpx.WriteProblem(w, r, http.StatusTooManyRequests, "SSE_LIMIT_REACHED", "Too many active SSE streams", "")
+		default:
+			httpx.WriteProblem(w, r, http.StatusServiceUnavailable, "STREAM_UNAVAILABLE", "Delivery stream unavailable", "")
+		}
+		return
+	}
+	defer cancel()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-
-	ch, cancel := hub.Subscribe(stream.Filter{TenantID: tenantID, EndpointID: epID})
-	defer cancel()
 
 	_, _ = io.WriteString(w, ": connected\n\n")
 	flusher.Flush()
@@ -644,7 +748,7 @@ func scopedTenantFilter(w http.ResponseWriter, r *http.Request, p auth.Principal
 	return &parsed, true
 }
 
-func proxyChaos(baseURL, method, path string) http.HandlerFunc {
+func proxyChaos(baseURL, controlToken, method, path string) http.HandlerFunc {
 	client := &http.Client{Timeout: 5 * time.Second}
 	return func(w http.ResponseWriter, r *http.Request) {
 		var bodyReader io.Reader
@@ -664,6 +768,9 @@ func proxyChaos(baseURL, method, path string) http.HandlerFunc {
 		if method == http.MethodPost {
 			req.Header.Set("Content-Type", "application/json")
 		}
+		if controlToken != "" {
+			req.Header.Set("Authorization", "Bearer "+controlToken)
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			httpx.WriteProblem(w, r, http.StatusBadGateway, "MOCK_SINK_UNAVAILABLE", "Mock sink unreachable", "")
@@ -680,7 +787,7 @@ func proxyChaos(baseURL, method, path string) http.HandlerFunc {
 func spaHandler(consoleFS fs.FS) http.HandlerFunc {
 	fileServer := http.FileServer(http.FS(consoleFS))
 	return func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/v1/") {
+		if isAPIPath(r.URL.Path) {
 			httpx.WriteProblem(w, r, http.StatusNotFound, "NOT_FOUND", "Endpoint not found", "")
 			return
 		}
@@ -688,17 +795,41 @@ func spaHandler(consoleFS fs.FS) http.HandlerFunc {
 		if clean == "" {
 			clean = "index.html"
 		}
+		if strings.HasPrefix(r.URL.Path, "/assets/") {
+			info, err := fs.Stat(consoleFS, clean)
+			if err != nil || info.IsDir() {
+				httpx.WriteProblem(w, r, http.StatusNotFound, "NOT_FOUND", "Asset not found", "")
+				return
+			}
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+		if clean == "index.html" {
+			idx, err := fs.ReadFile(consoleFS, "index.html")
+			if err == nil {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-cache")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(idx)
+				return
+			}
+		}
 		if info, err := fs.Stat(consoleFS, clean); err == nil && !info.IsDir() {
+			if strings.HasSuffix(clean, ".html") {
+				w.Header().Set("Cache-Control", "no-cache")
+			}
 			fileServer.ServeHTTP(w, r)
 			return
 		}
 		// Fallback to index.html for SPA client routes.
 		idx, err := fs.ReadFile(consoleFS, "index.html")
 		if err != nil {
-			http.NotFound(w, r)
+			httpx.WriteProblem(w, r, http.StatusNotFound, "NOT_FOUND", "Not found", "")
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(idx)
 	}
@@ -744,7 +875,7 @@ func writeControlErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, control.ErrConflict):
 		httpx.WriteProblem(w, r, http.StatusConflict, "CONFLICT", err.Error(), "")
 	case errors.Is(err, control.ErrSSRFBlocked):
-		httpx.WriteProblem(w, r, http.StatusUnprocessableEntity, "SSRF_BLOCKED", "Webhook URL blocked by SSRF protection", err.Error())
+		httpx.WriteProblem(w, r, http.StatusUnprocessableEntity, "SSRF_BLOCKED", "Webhook URL blocked by SSRF protection", "Destination URL is not permitted")
 	case errors.Is(err, control.ErrEndpointLimitHit):
 		httpx.WriteProblem(w, r, http.StatusUnprocessableEntity, "ENDPOINT_LIMIT_REACHED", err.Error(), "")
 	case errors.Is(err, control.ErrValidation):

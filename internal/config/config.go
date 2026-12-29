@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -36,8 +37,12 @@ type Config struct {
 
 	OTELExporterEndpoint string
 	OTELServiceName      string
+	JaegerBaseURL        string
 	MockSinkControlURL   string
+	MockSinkControlToken string
 	CORSAllowedOrigins   []string
+	RateLimitRPS         int
+	RateLimitBurst       int
 
 	WorkerID            string
 	WorkerConcurrency   int
@@ -83,14 +88,23 @@ func Parse(getenv func(string) string, serviceName string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	if err := rejectPlaceholderSecret("RELAY_MASTER_KEY", getenv("RELAY_MASTER_KEY"), masterKey, env); err != nil {
+		return Config{}, err
+	}
 	keyPepper, err := decodeSecret(getenv("RELAY_KEY_PEPPER"), 32, false, "RELAY_KEY_PEPPER")
 	if err != nil {
+		return Config{}, err
+	}
+	if err := rejectPlaceholderSecret("RELAY_KEY_PEPPER", getenv("RELAY_KEY_PEPPER"), keyPepper, env); err != nil {
 		return Config{}, err
 	}
 
 	adminToken := strings.TrimSpace(getenv("RELAY_ADMIN_TOKEN"))
 	if serviceName == "relay-api" && len(adminToken) < 24 {
 		return Config{}, errors.New("RELAY_ADMIN_TOKEN must be set and at least 24 characters long")
+	}
+	if adminToken != "" && env != EnvTest && isPlaceholderValue(adminToken) {
+		return Config{}, errors.New("RELAY_ADMIN_TOKEN must not use a default, placeholder, or well-known value")
 	}
 
 	dbURL := strings.TrimSpace(getenv("DATABASE_URL"))
@@ -139,6 +153,14 @@ func Parse(getenv func(string) string, serviceName string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid CB_FAILURE_THRESHOLD: %w", err)
 	}
+	rateLimitRPS, err := parseIntDefault(getenv("RATE_LIMIT_RPS"), 2000, 1, 1000000)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid RATE_LIMIT_RPS: %w", err)
+	}
+	rateLimitBurst, err := parseIntDefault(getenv("RATE_LIMIT_BURST"), 4000, 1, 1000000)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid RATE_LIMIT_BURST: %w", err)
+	}
 
 	dialTimeout, err := parseDurationDefault(getenv("WEBHOOK_DIAL_TIMEOUT"), 5*time.Second)
 	if err != nil {
@@ -177,6 +199,15 @@ func Parse(getenv func(string) string, serviceName string) (Config, error) {
 	if env == EnvDevelopment || env == EnvTest {
 		mockControl = strings.TrimRight(strings.TrimSpace(getenv("MOCK_SINK_CONTROL_URL")), "/")
 	}
+	mockControlToken := ""
+	if env == EnvDevelopment || env == EnvTest {
+		mockControlToken = strings.TrimSpace(getenv("MOCK_SINK_CONTROL_TOKEN"))
+	}
+
+	jaegerBaseURL := strings.TrimRight(stringDefault(getenv("JAEGER_BASE_URL"), "http://127.0.0.1:16686"), "/")
+	if err := validateHTTPBaseURL("JAEGER_BASE_URL", jaegerBaseURL); err != nil {
+		return Config{}, err
+	}
 
 	streamName := strings.TrimSpace(getenv("NATS_STREAM"))
 	if streamName == "" {
@@ -201,8 +232,12 @@ func Parse(getenv func(string) string, serviceName string) (Config, error) {
 		AllowPrivateSinks:    allowPrivate,
 		OTELExporterEndpoint: strings.TrimSpace(getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
 		OTELServiceName:      otelService,
+		JaegerBaseURL:        jaegerBaseURL,
 		MockSinkControlURL:   mockControl,
+		MockSinkControlToken: mockControlToken,
 		CORSAllowedOrigins:   corsOrigins,
+		RateLimitRPS:         rateLimitRPS,
+		RateLimitBurst:       rateLimitBurst,
 		WorkerID:             workerID,
 		WorkerConcurrency:    workerConcurrency,
 		ExpectedWorkers:      expectedWorkers,
@@ -282,4 +317,98 @@ func stringDefault(raw, fallback string) string {
 		return fallback
 	}
 	return trimmed
+}
+
+var placeholderMarkers = []string{
+	"change-me",
+	"change_me",
+	"changeme",
+	"placeholder",
+	"replace-with",
+	"replace_with",
+	"replace",
+	"example",
+	"dev-only",
+	"dev_only",
+	"insecure",
+	"default",
+	"dummy",
+}
+
+var knownDefaultSecrets = []string{
+	"0123456789abcdef0123456789abcdef",
+	"fedcba9876543210fedcba9876543210",
+	"relaygrid-dev-master-key-32bytes",
+	"relaygrid-dev-pepper-32bytes",
+	"dev-admin-token-change-me-0123456",
+}
+
+func rejectPlaceholderSecret(name, raw string, decoded []byte, env string) error {
+	// The test environment is allowed to use deterministic low-entropy keys.
+	if env == EnvTest {
+		return nil
+	}
+	if uniformBytes(decoded) {
+		return fmt.Errorf("%s must not be a default or placeholder key; generate 32 random bytes (openssl rand -base64 32)", name)
+	}
+	if isPlaceholderValue(raw) || isPlaceholderValue(string(decoded)) {
+		return fmt.Errorf("%s must not be a default or placeholder key; generate 32 random bytes (openssl rand -base64 32)", name)
+	}
+	for _, known := range knownDefaultSecrets {
+		if strings.EqualFold(string(decoded), known) || strings.EqualFold(strings.TrimSpace(raw), known) {
+			return fmt.Errorf("%s must not use a known default key; generate unique random bytes", name)
+		}
+	}
+	return nil
+}
+
+func isPlaceholderValue(value string) bool {
+	lower := strings.ToLower(strings.TrimSpace(value))
+	if lower == "" {
+		return false
+	}
+	for _, marker := range placeholderMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	for _, known := range knownDefaultSecrets {
+		if lower == known {
+			return true
+		}
+	}
+	return false
+}
+
+func uniformBytes(b []byte) bool {
+	if len(b) == 0 {
+		return true
+	}
+	for i := 1; i < len(b); i++ {
+		if b[i] != b[0] {
+			return false
+		}
+	}
+	return true
+}
+
+func validateHTTPBaseURL(name, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid %s: %w", name, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("invalid %s: scheme must be http or https", name)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("invalid %s: host is required", name)
+	}
+	if u.User != nil {
+		return fmt.Errorf("invalid %s: userinfo is not permitted", name)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("invalid %s: query and fragment are not permitted", name)
+	}
+	return nil
 }

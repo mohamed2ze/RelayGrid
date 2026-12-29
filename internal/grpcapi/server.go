@@ -9,6 +9,7 @@ import (
 	"github.com/mohamed2ze/RelayGrid/internal/auth"
 	relayv1 "github.com/mohamed2ze/RelayGrid/internal/gen/relay/v1"
 	"github.com/mohamed2ze/RelayGrid/internal/ingest"
+	"github.com/mohamed2ze/RelayGrid/internal/telemetry"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -61,17 +62,12 @@ func (s *Server) PublishEvent(ctx context.Context, req *relayv1.PublishEventRequ
 		return nil, status.Error(codes.PermissionDenied, "ingest scope required")
 	}
 
-	var tp string
-	if vals := md.Get("traceparent"); len(vals) > 0 {
-		tp = vals[0]
-	}
-
 	res, err := s.ingest.Publish(ctx, ingest.Request{
 		TenantID:       principal.TenantID,
 		IdempotencyKey: strings.TrimSpace(req.GetIdempotencyKey()),
 		EventType:      strings.TrimSpace(req.GetEventType()),
 		Payload:        json.RawMessage(req.GetPayloadJson()),
-		Traceparent:    tp,
+		Traceparent:    telemetry.InjectTraceparent(ctx),
 	}, "grpc")
 	if err != nil {
 		switch {

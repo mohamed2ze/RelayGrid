@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestIsBlockedAddr(t *testing.T) {
@@ -29,6 +30,17 @@ func TestIsBlockedAddr(t *testing.T) {
 		"::ffff:127.0.0.1",
 		"::ffff:169.254.169.254",
 		"::ffff:10.0.0.8",
+		"::127.0.0.1",
+		"64:ff9b::7f00:1",
+		"64:ff9b:1::1",
+		"100::1",
+		"2001::1",
+		"2001:db8::1",
+		"2002:7f00:1::1",
+		"192.88.99.1",
+		"192.0.2.1",
+		"198.51.100.1",
+		"203.0.113.1",
 		"fc00::1",
 		"fd12:3456::1",
 		"fe80::1",
@@ -157,5 +169,32 @@ func TestReadSnippet_CapsAndSanitizes(t *testing.T) {
 	}
 	if strings.ContainsRune(snippet, '\x00') {
 		t.Fatal("expected NUL bytes stripped")
+	}
+}
+
+func TestReadSnippet_StripsANSIAndControlAndPreservesUTF8(t *testing.T) {
+	input := "\x1b[31mred\x1b[0m\x1b]0;title\x07\x00\x07ok\nnext\tcell"
+	snippet, err := ReadSnippet(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsAny(snippet, "\x1b\x00\x07\x1b") || strings.Contains(snippet, "[31m") || strings.Contains(snippet, "]0;") {
+		t.Fatalf("expected ANSI and control characters stripped, got %q", snippet)
+	}
+	if !strings.Contains(snippet, "red") || !strings.Contains(snippet, "ok next cell") {
+		t.Fatalf("expected printable content preserved, got %q", snippet)
+	}
+
+	// Force a multibyte rune across the 4 KiB truncation boundary.
+	long := strings.Repeat("a", MaxResponseSnippetBytes-1) + "é" + strings.Repeat("b", 32)
+	snippet, err = ReadSnippet(strings.NewReader(long))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snippet) > MaxResponseSnippetBytes {
+		t.Fatalf("snippet exceeded cap: %d", len(snippet))
+	}
+	if !utf8.ValidString(snippet) || strings.ContainsRune(snippet, utf8.RuneError) {
+		t.Fatal("snippet must remain valid UTF-8 without splitting runes")
 	}
 }
