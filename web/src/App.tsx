@@ -575,7 +575,7 @@ export function App() {
         <div className="login-card">
           <div className="login-brand">
             <span className="brand-mark" aria-hidden="true">
-              <Activity size={14} strokeWidth={2.2} />
+              <img src="/logo-mark.jpeg" alt="" className="brand-logo" />
             </span>
             <div>
               <h1 className="login-title">RelayGrid Console</h1>
@@ -630,7 +630,7 @@ export function App() {
       <aside className="sidebar">
         <div className="brand">
           <span className="brand-mark" aria-hidden="true">
-            <Activity size={14} strokeWidth={2.2} />
+            <img src="/logo-mark.jpeg" alt="" className="brand-logo" />
           </span>
           <div>
             <div className="brand-name">RelayGrid</div>

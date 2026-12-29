@@ -1,3 +1,5 @@
+![RelayGrid — Transactional Outbox & Webhook Relay](docs/assets/banner.jpeg)
+
 # RelayGrid
 
 > **Status:** Implemented across Slices 1–6, the reliability/security/operator-console/operations hardening pass, and periodic PostgreSQL retention pruning (`0004_retention_indexes`, `internal/retention`). Verified on 2026-12-29 with `go vet`, `golangci-lint` (0 issues), `go test -race` unit tests (**49.2%** unit-only non-generated coverage), real PostgreSQL 17.5 retention integration test (`testcontainers-go`), full Docker Compose stack boot (`15/15` healthy + `demo-burst` delivered), `grafana/k6` ingestion benchmarks, and live Console + Jaeger screenshots. `govulncheck` still reports standard-library advisories in host Go 1.26.8 fixed in newer Go 1.26 patch releases. See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the full verification matrix.
@@ -14,6 +16,12 @@ Across this workspace, existing applications prove polyglot monolith design, sin
 4. Compiled systems/cloud-native infrastructure engineering in **Go**.
 
 `RelayGrid` closes all four gaps as an independent platform without modifying any existing repository.
+
+## Architecture Flow
+
+![RelayGrid architecture flow from API Gateway through PostgreSQL Outbox, Message Broker, Parallel Worker Pool, and External Webhook Sinks](docs/assets/architecture-hero.jpeg)
+
+> A GitHub social preview image is included at [docs/assets/og-card.jpeg](docs/assets/og-card.jpeg) (upload under repository **Settings → General → Social preview**).
 
 ## Live Preview & Measured Performance
 
