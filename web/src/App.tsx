@@ -16,10 +16,19 @@ import {
   X,
 } from 'lucide-react';
 import { ApiError, api, connectDeliveryStream } from './api';
-import { CircuitBadge, StatusBadge, formatTime, shortId } from './components/Badges';
+import {
+  CircuitBadge,
+  StatusBadge,
+  compactUrl,
+  formatNumber,
+  formatTime,
+  shortId,
+} from './components/Badges';
+import { ThroughputSparkline, type SparkBucket } from './components/ThroughputSparkline';
 import type {
   Delivery,
   DeliveryAttempt,
+  DeliveryStatus,
   DeliveryUpdate,
   Endpoint,
   MeResponse,
@@ -29,19 +38,66 @@ import type {
 } from './types';
 
 type Tab = 'live' | 'endpoints' | 'dlq' | 'chaos';
+type StatusFilter = 'ALL' | DeliveryStatus;
+
+interface LiveTailRow {
+  id: string;
+  event_type: string;
+  endpoint_id: string;
+  endpoint_url: string;
+  status: DeliveryStatus;
+  attempt: number;
+  http_status?: number;
+  latency_ms?: number;
+  outcome?: string;
+  trace_id?: string;
+  last_error?: string;
+  updated_at: string;
+  source: 'sse' | 'poll';
+  fresh_at?: number;
+}
+
 const TOKEN_STORAGE_KEY = 'relaygrid_operator_token';
 const DEFAULT_JAEGER_BASE = 'http://127.0.0.1:16686';
+const MAX_TAIL_ROWS = 120;
+const SPARK_WINDOW_SEC = 30;
 
 function traceURL(base: string, traceId: string): string {
   return `${base.replace(/\/+$/, '')}/trace/${traceId}`;
 }
 
+function httpToneClass(code?: number): string {
+  if (!code) return 'cell-dim';
+  if (code >= 200 && code < 300) return 'cell-http-ok';
+  if (code === 429 || (code >= 500 && code < 600)) return 'cell-http-warn';
+  if (code >= 400) return 'cell-http-err';
+  return 'cell-mono';
+}
+
+function waterfallBarClass(outcome: string, httpStatus?: number): string {
+  if (outcome === 'SUCCEEDED' || outcome === 'DELIVERED' || (httpStatus && httpStatus >= 200 && httpStatus < 300)) {
+    return 'waterfall-bar waterfall-bar-ok';
+  }
+  if (outcome === 'FAILED_PERMANENT' || outcome === 'DLQ' || outcome === 'CIRCUIT_OPEN') {
+    return 'waterfall-bar waterfall-bar-err';
+  }
+  return 'waterfall-bar waterfall-bar-warn';
+}
+
 const SECTION_META: Record<Tab, { detail: string }> = {
-  live: { detail: 'Real-time delivery stream and recent attempts' },
+  live: { detail: 'Unified delivery tail & telemetry' },
   endpoints: { detail: 'Webhook destinations, rate limits, and breaker state' },
-  dlq: { detail: 'Terminal failures available for inspection and replay' },
-  chaos: { detail: 'Failure simulation for local and staging receivers' },
+  dlq: { detail: 'Terminal failures for inspection and replay' },
+  chaos: { detail: 'Failure injection for local and staging receivers' },
 };
+
+const STATUS_FILTER_OPTIONS: Array<{ value: StatusFilter; label: string }> = [
+  { value: 'ALL', label: 'All' },
+  { value: 'DELIVERED', label: 'Delivered' },
+  { value: 'RETRY_SCHEDULED', label: 'Retrying' },
+  { value: 'PENDING', label: 'Pending' },
+  { value: 'DLQ', label: 'DLQ' },
+];
 
 export function App() {
   const [token, setToken] = useState<string>(() => sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? '');
@@ -66,6 +122,14 @@ export function App() {
   const [deliveries, setDeliveries] = useState<Delivery[]>([]);
   const [dlqItems, setDlqItems] = useState<Delivery[]>([]);
   const [liveEvents, setLiveEvents] = useState<DeliveryUpdate[]>([]);
+  const [sparkBuckets, setSparkBuckets] = useState<SparkBucket[]>([]);
+  const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
+  const [streamPaused, setStreamPaused] = useState<boolean>(false);
+  const [bufferedCount, setBufferedCount] = useState<number>(0);
+  const [tailStatusFilter, setTailStatusFilter] = useState<StatusFilter>('ALL');
+  const [tailTextFilter, setTailTextFilter] = useState<string>('');
+  const [freshMarks, setFreshMarks] = useState<Record<string, number>>({});
+
   const [chaos, setChaos] = useState<MockSinkStatus | null>(null);
   const [chaosAvailable, setChaosAvailable] = useState<boolean>(true);
   const [notice, setNotice] = useState<string>('');
@@ -87,6 +151,44 @@ export function App() {
   const [dlqTenantFilter, setDlqTenantFilter] = useState<string>('');
 
   const liveRefreshTimer = useRef<number | null>(null);
+  const streamPausedRef = useRef<boolean>(false);
+  const bufferedEventsRef = useRef<DeliveryUpdate[]>([]);
+
+  useEffect(() => {
+    streamPausedRef.current = streamPaused;
+  }, [streamPaused]);
+
+  const recordSparkBucket = useCallback((update: DeliveryUpdate) => {
+    const parsed = Date.parse(update.ts);
+    const sec = Number.isNaN(parsed) ? Math.floor(Date.now() / 1000) : Math.floor(parsed / 1000);
+    const cutoff = Math.floor(Date.now() / 1000) - (SPARK_WINDOW_SEC + 10);
+    const isDelivered = update.status === 'DELIVERED';
+    const isRetriedOrDlq = update.status === 'RETRY_SCHEDULED' || update.status === 'DLQ';
+    if (!isDelivered && !isRetriedOrDlq) return;
+
+    setSparkBuckets((prev) => {
+      const next = prev.filter((b) => b.sec >= cutoff);
+      const idx = next.findIndex((b) => b.sec === sec);
+      if (idx >= 0) {
+        const cur = next[idx];
+        next[idx] = {
+          sec,
+          delivered: cur.delivered + (isDelivered ? 1 : 0),
+          retried: cur.retried + (isRetriedOrDlq ? 1 : 0),
+        };
+        return next;
+      }
+      return [
+        ...next,
+        {
+          sec,
+          delivered: isDelivered ? 1 : 0,
+          retried: isRetriedOrDlq ? 1 : 0,
+        },
+      ];
+    });
+    setNowSec((cur) => Math.max(cur, sec));
+  }, []);
 
   const flashNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -161,12 +263,38 @@ export function App() {
     void loadAll(token);
   }, [token, loadAll]);
 
+  // Tick rolling sparkline window every second while authenticated and unpaused.
+  useEffect(() => {
+    if (!authed || streamPaused) return;
+    const id = window.setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [authed, streamPaused]);
+
+  // Close drawer with Escape.
+  useEffect(() => {
+    if (!selectedDelivery) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectedDelivery(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selectedDelivery]);
+
   useEffect(() => {
     if (!token || !authed) return;
     const stop = connectDeliveryStream(
       token,
       (update) => {
-        setLiveEvents((prev) => [update, ...prev].slice(0, 120));
+        recordSparkBucket(update);
+        if (streamPausedRef.current) {
+          bufferedEventsRef.current = [update, ...bufferedEventsRef.current].slice(0, MAX_TAIL_ROWS);
+          setBufferedCount(bufferedEventsRef.current.length);
+          return;
+        }
+        setLiveEvents((prev) => [update, ...prev].slice(0, MAX_TAIL_ROWS));
+        setFreshMarks((prev) => ({ ...prev, [update.delivery_id]: Date.now() }));
         if (liveRefreshTimer.current === null) {
           liveRefreshTimer.current = window.setTimeout(() => {
             liveRefreshTimer.current = null;
@@ -183,7 +311,28 @@ export function App() {
         liveRefreshTimer.current = null;
       }
     };
-  }, [token, authed, loadAll]);
+  }, [token, authed, loadAll, recordSparkBucket]);
+
+  const handleTogglePause = () => {
+    if (streamPaused) {
+      const pending = bufferedEventsRef.current;
+      bufferedEventsRef.current = [];
+      setBufferedCount(0);
+      setStreamPaused(false);
+      if (pending.length > 0) {
+        const now = Date.now();
+        setLiveEvents((prev) => [...pending, ...prev].slice(0, MAX_TAIL_ROWS));
+        setFreshMarks((prev) => {
+          const next = { ...prev };
+          for (const ev of pending) next[ev.delivery_id] = now;
+          return next;
+        });
+        void loadAll(token);
+      }
+    } else {
+      setStreamPaused(true);
+    }
+  };
 
   const handleSignIn = (e: React.FormEvent) => {
     e.preventDefault();
@@ -203,6 +352,11 @@ export function App() {
     setAuthed(false);
     setMe(null);
     setLiveEvents([]);
+    setSparkBuckets([]);
+    setFreshMarks({});
+    bufferedEventsRef.current = [];
+    setBufferedCount(0);
+    setStreamPaused(false);
   };
 
   const handleCreateEndpoint = async (e: React.FormEvent) => {
@@ -249,6 +403,9 @@ export function App() {
     try {
       const res = await api.replayDLQ(token, payload);
       flashNotice(`Requeued ${res.requeued_count} DLQ deliver${res.requeued_count === 1 ? 'y' : 'ies'} (job ${shortId(res.replay_job_id)})`);
+      if (payload.delivery_id && selectedDelivery?.delivery.id === payload.delivery_id) {
+        setSelectedDelivery(null);
+      }
       await loadAll(token);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Replay failed');
@@ -286,6 +443,91 @@ export function App() {
     }
   };
 
+  const endpointUrlById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ep of endpoints) {
+      map.set(ep.id, ep.url);
+    }
+    return map;
+  }, [endpoints]);
+
+  // Unified Live Tail rows: merge SSE updates with polled recent deliveries, deduped by delivery_id.
+  const unifiedTailRows = useMemo<LiveTailRow[]>(() => {
+    const byId = new Map<string, LiveTailRow>();
+
+    for (const d of deliveries) {
+      byId.set(d.id, {
+        id: d.id,
+        event_type: d.event_type,
+        endpoint_id: d.endpoint_id,
+        endpoint_url: d.endpoint_url || endpointUrlById.get(d.endpoint_id) || d.endpoint_id,
+        status: d.status,
+        attempt: d.attempt_count,
+        last_error: d.last_error,
+        updated_at: d.updated_at,
+        source: 'poll',
+      });
+    }
+
+    // Apply SSE frames oldest-to-newest so latest frame wins for each delivery_id.
+    for (let i = liveEvents.length - 1; i >= 0; i--) {
+      const ev = liveEvents[i];
+      const existing = byId.get(ev.delivery_id);
+      const evMs = Date.parse(ev.ts);
+      const exMs = existing ? Date.parse(existing.updated_at) : 0;
+      const isNewerOrEqual = !existing || Number.isNaN(evMs) || Number.isNaN(exMs) || evMs >= exMs;
+
+      if (isNewerOrEqual) {
+        byId.set(ev.delivery_id, {
+          id: ev.delivery_id,
+          event_type: ev.event_type,
+          endpoint_id: ev.endpoint_id,
+          endpoint_url: existing?.endpoint_url || endpointUrlById.get(ev.endpoint_id) || ev.endpoint_id,
+          status: ev.status,
+          attempt: ev.attempt,
+          http_status: ev.http_status ?? existing?.http_status,
+          latency_ms: ev.latency_ms,
+          outcome: ev.outcome ?? existing?.outcome,
+          trace_id: ev.trace_id ?? existing?.trace_id,
+          last_error: existing?.last_error,
+          updated_at: ev.ts,
+          source: 'sse',
+          fresh_at: freshMarks[ev.delivery_id],
+        });
+      } else if (existing) {
+        // Still enrich existing row with latency/http/trace if missing.
+        byId.set(ev.delivery_id, {
+          ...existing,
+          http_status: existing.http_status ?? ev.http_status,
+          latency_ms: existing.latency_ms ?? ev.latency_ms,
+          outcome: existing.outcome ?? ev.outcome,
+          trace_id: existing.trace_id ?? ev.trace_id,
+          fresh_at: freshMarks[ev.delivery_id],
+        });
+      }
+    }
+
+    return Array.from(byId.values())
+      .sort((a, b) => {
+        const ta = Date.parse(a.updated_at) || 0;
+        const tb = Date.parse(b.updated_at) || 0;
+        return tb - ta;
+      })
+      .slice(0, MAX_TAIL_ROWS);
+  }, [deliveries, liveEvents, endpointUrlById, freshMarks]);
+
+  const filteredTailRows = useMemo(() => {
+    const query = tailTextFilter.trim().toLowerCase();
+    return unifiedTailRows.filter((row) => {
+      if (tailStatusFilter !== 'ALL' && row.status !== tailStatusFilter) return false;
+      if (query) {
+        const haystack = `${row.event_type} ${row.id} ${row.endpoint_url} ${row.last_error ?? ''} ${row.outcome ?? ''}`.toLowerCase();
+        if (!haystack.includes(query)) return false;
+      }
+      return true;
+    });
+  }, [unifiedTailRows, tailStatusFilter, tailTextFilter]);
+
   const dlqTenants = useMemo(() => {
     const byId = new Map<string, string>();
     for (const t of tenants) byId.set(t.id, t.name);
@@ -322,17 +564,22 @@ export function App() {
     [endpoints],
   );
 
+  const maxAttemptLatency = useMemo(() => {
+    if (!selectedDelivery || selectedDelivery.attempts.length === 0) return 1;
+    return Math.max(1, ...selectedDelivery.attempts.map((a) => a.latency_ms || 0));
+  }, [selectedDelivery]);
+
   if (!token || !authed) {
     return (
       <main className="login-page">
         <div className="login-card">
           <div className="login-brand">
             <span className="brand-mark" aria-hidden="true">
-              <Activity size={16} strokeWidth={2} />
+              <Activity size={14} strokeWidth={2.2} />
             </span>
             <div>
               <h1 className="login-title">RelayGrid Console</h1>
-              <p className="login-sub">Operator access</p>
+              <p className="login-sub">Operator telemetry access</p>
             </div>
           </div>
 
@@ -340,14 +587,14 @@ export function App() {
             <label className="field">
               <span className="field-label">Operator token or API key</span>
               <div className="input-with-icon">
-                <KeyRound size={14} />
+                <KeyRound size={13} />
                 <input
                   type="password"
                   value={tokenDraft}
                   onChange={(e) => setTokenDraft(e.target.value)}
                   placeholder="RELAY_ADMIN_TOKEN or rg_live_..."
                   autoComplete="off"
-                  className="input"
+                  className="input input-mono"
                 />
               </div>
             </label>
@@ -383,11 +630,11 @@ export function App() {
       <aside className="sidebar">
         <div className="brand">
           <span className="brand-mark" aria-hidden="true">
-            <Activity size={16} strokeWidth={2} />
+            <Activity size={14} strokeWidth={2.2} />
           </span>
           <div>
             <div className="brand-name">RelayGrid</div>
-            <div className="brand-sub">Control plane</div>
+            <div className="brand-sub">NOC Console</div>
           </div>
         </div>
 
@@ -405,7 +652,7 @@ export function App() {
                     aria-current={tab === id ? 'page' : undefined}
                     className={`nav-item${tab === id ? ' is-active' : ''}`}
                   >
-                    <Icon size={15} strokeWidth={1.8} />
+                    <Icon size={14} strokeWidth={1.8} />
                     {label}
                   </button>
                 ))}
@@ -435,12 +682,12 @@ export function App() {
           </div>
           <div className="topbar-actions">
             <span className={`conn conn-${sseState}`}>
-              <span className="conn-dot" aria-hidden="true" />
+              <span className="conn-sq" aria-hidden="true" />
               SSE {sseState}
             </span>
             {stats.redis_degraded && (
-              <span className="badge badge-warn">
-                <AlertTriangle size={11} /> Redis degraded
+              <span className="status-ind status-warn">
+                <AlertTriangle size={12} /> Redis degraded
               </span>
             )}
             <button
@@ -448,7 +695,7 @@ export function App() {
               onClick={() => void loadAll(token)}
               className="btn btn-secondary btn-sm"
             >
-              <RefreshCw size={13} /> Refresh
+              <RefreshCw size={12} /> Refresh
             </button>
             <button type="button" onClick={handleSignOut} className="btn btn-ghost btn-sm">
               Disconnect
@@ -460,7 +707,7 @@ export function App() {
           {notice && (
             <div role="status" className="banner banner-success">
               <span className="banner-main">
-                <CheckCircle2 size={14} /> {notice}
+                <CheckCircle2 size={13} /> {notice}
               </span>
               <button
                 type="button"
@@ -468,14 +715,14 @@ export function App() {
                 aria-label="Dismiss notice"
                 className="banner-close"
               >
-                <X size={13} />
+                <X size={12} />
               </button>
             </div>
           )}
           {errorMsg && (
             <div role="alert" className="banner banner-error">
               <span className="banner-main">
-                <AlertTriangle size={14} /> {errorMsg}
+                <AlertTriangle size={13} /> {errorMsg}
               </span>
               <button
                 type="button"
@@ -483,115 +730,184 @@ export function App() {
                 aria-label="Dismiss error"
                 className="banner-close"
               >
-                <X size={13} />
+                <X size={12} />
               </button>
             </div>
           )}
 
-          <section aria-label="Key metrics" className="metric-bar">
-            <Metric label="Delivered" value={stats.delivered} />
-            <Metric label="Pending" value={stats.pending} />
-            <Metric label="Retrying" value={stats.retry_scheduled} />
-            <Metric label="DLQ" value={stats.dlq} tone={stats.dlq > 0 ? 'danger' : undefined} />
-            <Metric label="Outbox Lag" value={stats.outbox_unpublished} tone={stats.outbox_unpublished > 0 ? 'warn' : undefined} />
-            <Metric label="Open Circuits" value={openCircuits} tone={openCircuits > 0 ? 'warn' : undefined} />
+          <section aria-label="Key metrics" className="telemetry-strip">
+            <div className="telemetry-primary">
+              <div className="telemetry-delivered">
+                <p className="telemetry-label">Delivered</p>
+                <p className="telemetry-delivered-val">{formatNumber(stats.delivered)}</p>
+              </div>
+              <ThroughputSparkline buckets={sparkBuckets} nowSec={nowSec} windowSeconds={SPARK_WINDOW_SEC} />
+            </div>
+            <div className="telemetry-secondary">
+              <div className="telemetry-cell">
+                <p className="telemetry-label">Pending</p>
+                <p className={`telemetry-cell-val${stats.pending === 0 ? ' is-calm' : ''}`}>
+                  {formatNumber(stats.pending)}
+                </p>
+              </div>
+              <div className="telemetry-cell">
+                <p className="telemetry-label">Retrying</p>
+                <p className={`telemetry-cell-val${stats.retry_scheduled > 0 ? ' is-warn' : ' is-calm'}`}>
+                  {formatNumber(stats.retry_scheduled)}
+                </p>
+              </div>
+              <div className="telemetry-cell">
+                <p className="telemetry-label">Outbox Lag</p>
+                <p className={`telemetry-cell-val${stats.outbox_unpublished > 0 ? ' is-warn' : ' is-calm'}`}>
+                  {formatNumber(stats.outbox_unpublished)}
+                </p>
+              </div>
+              <div className="telemetry-cell">
+                <p className="telemetry-label">DLQ</p>
+                <p className={`telemetry-cell-val${stats.dlq > 0 ? ' is-danger' : ' is-calm'}`}>
+                  {formatNumber(stats.dlq)}
+                </p>
+              </div>
+              <div className="telemetry-cell">
+                <p className="telemetry-label">Open Circuits</p>
+                <p className={`telemetry-cell-val${openCircuits > 0 ? ' is-danger' : ' is-calm'}`}>
+                  {formatNumber(openCircuits)}
+                </p>
+              </div>
+            </div>
           </section>
 
           {tab === 'live' && (
-            <section className="live-grid">
-              <div className="panel">
-                <div className="panel-head">
-                  <h2 className="panel-title">Real-Time SSE Stream</h2>
-                  <span className="panel-meta">{liveEvents.length} events</span>
-                </div>
-                {liveEvents.length === 0 ? (
-                  <p className="empty-state" style={{ margin: 0 }}>
-                    Waiting for <code>delivery_update</code> frames over SSE…
-                  </p>
-                ) : (
-                  <ul className="stream-list">
-                    {liveEvents.map((ev, idx) => (
-                      <li key={`${ev.delivery_id}-${ev.ts}-${idx}`} className="stream-item">
-                        <div className="stream-row">
-                          <StatusBadge status={ev.status} />
-                          <span className="mono stream-time">{formatTime(ev.ts)}</span>
-                        </div>
-                        <div className="stream-row stream-detail">
-                          <span className="mono stream-event">{ev.event_type}</span>
-                          <span className="mono stream-meta">
-                            {ev.http_status ? `HTTP ${ev.http_status}` : ev.outcome ?? '—'} · {ev.latency_ms}ms
-                          </span>
-                        </div>
-                        {ev.trace_id && (
-                          <a
-                            href={traceURL(jaegerBase, ev.trace_id)}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="trace-link"
-                          >
-                            trace {shortId(ev.trace_id)} <ExternalLink size={10} />
-                          </a>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
+            <section className="panel">
+              <div className="panel-head">
+                <h2 className="panel-title">
+                  <Activity size={13} /> Live Tail
+                </h2>
+                <span className="panel-meta">
+                  {filteredTailRows.length} of {unifiedTailRows.length} deliveries · click row to inspect
+                </span>
               </div>
-
-              <div className="panel">
-                <div className="panel-head">
-                  <h2 className="panel-title">Recent Deliveries</h2>
-                  <span className="panel-meta">{deliveries.length} shown</span>
+              <div className="toolbar">
+                <div className="toolbar-group">
+                  <button
+                    type="button"
+                    onClick={handleTogglePause}
+                    className={`btn btn-sm${streamPaused ? ' btn-toggle-active' : ' btn-secondary'}`}
+                    aria-pressed={streamPaused}
+                  >
+                    {streamPaused ? (
+                      <>
+                        <Play size={11} /> Resume{bufferedCount > 0 ? ` (${bufferedCount})` : ''}
+                      </>
+                    ) : (
+                      <>
+                        <Pause size={11} /> Pause stream
+                      </>
+                    )}
+                  </button>
+                  <div className="filter-tabs" role="group" aria-label="Filter deliveries by status">
+                    {STATUS_FILTER_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setTailStatusFilter(opt.value)}
+                        aria-pressed={tailStatusFilter === opt.value}
+                        className={`filter-tab${tailStatusFilter === opt.value ? ' is-active' : ''}`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <div className="table-wrap">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Status</th>
-                        <th>Event Type</th>
-                        <th>Endpoint</th>
-                        <th>Tries</th>
-                        <th>Updated</th>
-                        <th />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {deliveries.map((d) => (
+                <div className="toolbar-group">
+                  <input
+                    aria-label="Filter deliveries by event type or text"
+                    placeholder="Filter event / ID / endpoint..."
+                    value={tailTextFilter}
+                    onChange={(e) => setTailTextFilter(e.target.value)}
+                    className="input input-mono"
+                    style={{ minWidth: 220 }}
+                  />
+                </div>
+              </div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Status</th>
+                      <th>Event Type</th>
+                      <th>Endpoint</th>
+                      <th>HTTP</th>
+                      <th>Latency</th>
+                      <th>Attempt</th>
+                      <th>Trace</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredTailRows.map((row) => {
+                      const isFresh = row.fresh_at !== undefined && Date.now() - row.fresh_at < 2000;
+                      return (
                         <tr
-                          key={d.id}
-                          onClick={() => void handleInspectDelivery(d.id)}
-                          className="is-clickable"
+                          key={row.id}
+                          onClick={() => void handleInspectDelivery(row.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              void handleInspectDelivery(row.id);
+                            }
+                          }}
+                          tabIndex={0}
+                          aria-label={`Inspect delivery ${shortId(row.id)} (${row.event_type})`}
+                          className={`is-clickable${isFresh ? ' is-fresh' : ''}`}
                         >
+                          <td className="cell-time">{formatTime(row.updated_at)}</td>
                           <td>
-                            <StatusBadge status={d.status} />
+                            <StatusBadge status={row.status} attempt={row.attempt} />
                           </td>
-                          <td className="mono cell-mono">{d.event_type}</td>
-                          <td className="cell-url">{d.endpoint_url}</td>
-                          <td className="mono cell-mono">{d.attempt_count}</td>
-                          <td className="cell-time">{formatTime(d.updated_at)}</td>
-                          <td className="cell-actions">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleInspectDelivery(d.id);
-                              }}
-                              className="btn btn-secondary btn-sm"
-                              aria-label={`Inspect delivery ${shortId(d.id)}`}
-                            >
-                              Inspect
-                            </button>
+                          <td className="cell-mono">{row.event_type}</td>
+                          <td className="cell-url" title={row.endpoint_url}>
+                            {compactUrl(row.endpoint_url)}
+                          </td>
+                          <td className={`cell-mono ${httpToneClass(row.http_status)}`}>
+                            {row.http_status ?? '—'}
+                          </td>
+                          <td className="cell-mono">
+                            {row.latency_ms !== undefined ? `${row.latency_ms}ms` : '—'}
+                          </td>
+                          <td className="cell-dim">#{row.attempt}</td>
+                          <td onClick={(e) => e.stopPropagation()}>
+                            {row.trace_id ? (
+                              <a
+                                href={traceURL(jaegerBase, row.trace_id)}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="trace-link"
+                              >
+                                {shortId(row.trace_id)} <ExternalLink size={10} />
+                              </a>
+                            ) : (
+                              <span className="cell-dim">—</span>
+                            )}
                           </td>
                         </tr>
-                      ))}
-                      {deliveries.length === 0 && (
-                        <tr className="empty-row">
-                          <td colSpan={6}>No deliveries recorded yet.</td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
+                      );
+                    })}
+                    {filteredTailRows.length === 0 && (
+                      <tr className="empty-row">
+                        <td colSpan={8}>
+                          {unifiedTailRows.length === 0 ? (
+                            <>
+                              Waiting for <code>delivery_update</code> frames over SSE…
+                            </>
+                          ) : (
+                            'No deliveries match the active filter.'
+                          )}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
               </div>
             </section>
           )}
@@ -601,7 +917,7 @@ export function App() {
               <form onSubmit={handleCreateEndpoint} className="panel">
                 <div className="panel-head">
                   <h2 className="panel-title">
-                    <Plus size={14} /> Register Endpoint
+                    <Plus size={13} /> Register Endpoint
                   </h2>
                 </div>
                 <div className="panel-body form-stack">
@@ -690,9 +1006,7 @@ export function App() {
               <div className="panel">
                 <div className="panel-head">
                   <h2 className="panel-title">Endpoints &amp; Distributed Circuit State</h2>
-                  <span className="panel-meta">
-                    {endpoints.length} registered
-                  </span>
+                  <span className="panel-meta">{endpoints.length} registered</span>
                 </div>
                 <div className="endpoint-list">
                   {endpoints.map((ep) => (
@@ -701,12 +1015,14 @@ export function App() {
                         <div className="endpoint-badges">
                           <StatusBadge status={ep.status} />
                           <CircuitBadge state={ep.circuit.state} failures={ep.circuit.failures} />
-                          <span className="mono id-chip">{shortId(ep.id)}</span>
+                          <span className="id-chip">{shortId(ep.id)}</span>
                         </div>
-                        <p className="endpoint-url">{ep.url}</p>
+                        <p className="endpoint-url" title={ep.url}>
+                          {compactUrl(ep.url)}
+                        </p>
                         <p className="endpoint-meta" style={{ margin: 0 }}>
                           <span>
-                            Events <code>{ep.event_types.join(', ')}</code>
+                            events <code>{ep.event_types.join(', ')}</code>
                           </span>
                           <span>{ep.max_rps} rps</span>
                           <span>conc {ep.max_concurrency}</span>
@@ -720,11 +1036,11 @@ export function App() {
                       >
                         {ep.status === 'ACTIVE' ? (
                           <>
-                            <Pause size={12} /> Pause
+                            <Pause size={11} /> Pause
                           </>
                         ) : (
                           <>
-                            <Play size={12} /> Resume
+                            <Play size={11} /> Resume
                           </>
                         )}
                       </button>
@@ -743,7 +1059,9 @@ export function App() {
           {tab === 'dlq' && (
             <section className="panel">
               <div className="panel-head">
-                <h2 className="panel-title">Dead-Letter Queue</h2>
+                <h2 className="panel-title">
+                  <RotateCcw size={13} /> Dead-Letter Queue
+                </h2>
                 <span className="panel-meta">
                   {filteredDLQ.length} of {dlqItems.length} deliveries
                 </span>
@@ -773,7 +1091,7 @@ export function App() {
                     <option value="">All endpoints</option>
                     {endpoints.map((ep) => (
                       <option key={ep.id} value={ep.id}>
-                        {shortId(ep.id)} · {ep.url}
+                        {shortId(ep.id)} · {compactUrl(ep.url)}
                       </option>
                     ))}
                   </select>
@@ -798,7 +1116,7 @@ export function App() {
                   }
                   className="btn btn-danger btn-sm"
                 >
-                  <RotateCcw size={13} /> Replay DLQ ({filteredDLQ.length})
+                  <RotateCcw size={12} /> Replay DLQ ({filteredDLQ.length})
                 </button>
               </div>
               <div className="table-wrap">
@@ -815,19 +1133,25 @@ export function App() {
                   </thead>
                   <tbody>
                     {filteredDLQ.map((item) => (
-                      <tr key={item.id}>
-                        <td className="mono cell-mono">{item.event_type}</td>
-                        <td className="cell-url">{item.endpoint_url}</td>
+                      <tr
+                        key={item.id}
+                        className="is-clickable"
+                        onClick={() => void handleInspectDelivery(item.id)}
+                      >
+                        <td className="cell-mono">{item.event_type}</td>
+                        <td className="cell-url" title={item.endpoint_url}>
+                          {compactUrl(item.endpoint_url)}
+                        </td>
                         <td className="cell-error">{item.last_error || '—'}</td>
-                        <td className="mono cell-mono">{item.attempt_count}</td>
+                        <td className="cell-mono">{item.attempt_count}</td>
                         <td className="cell-time">{formatTime(item.updated_at)}</td>
-                        <td className="cell-actions">
+                        <td className="cell-actions" onClick={(e) => e.stopPropagation()}>
                           <button
                             type="button"
                             onClick={() => void handleReplay({ delivery_id: item.id, limit: 1 })}
                             className="btn btn-secondary btn-sm"
                           >
-                            <Send size={12} /> Replay
+                            <Send size={11} /> Replay
                           </button>
                         </td>
                       </tr>
@@ -846,7 +1170,9 @@ export function App() {
           {tab === 'chaos' && (
             <section className="panel">
               <div className="panel-head">
-                <h2 className="panel-title">Chaos Mock Sink Controls</h2>
+                <h2 className="panel-title">
+                  <Flame size={13} /> Chaos Mock Sink Controls
+                </h2>
                 {chaosAvailable && (
                   <span className="panel-meta">
                     Active mode <code>{chaos?.mode ?? '—'}</code>
@@ -863,9 +1189,9 @@ export function App() {
               ) : (
                 <div className="chaos-body">
                   <div className="chaos-summary">
-                    <p className="chaos-readout" style={{ margin: 0 }}>
+                    <p className="chaos-readout">
                       Active mode: <code>{chaos?.mode ?? '—'}</code> · Total received:{' '}
-                      <code>{chaos?.total_counter ?? 0}</code>
+                      <code className="tabular">{formatNumber(chaos?.total_counter ?? 0)}</code>
                     </p>
                     <button
                       type="button"
@@ -901,15 +1227,23 @@ export function App() {
                           <div className="webhook-row">
                             <div className="webhook-left">
                               <span className="mono webhook-event">{ev.event_type}</span>
-                              <span className="mono webhook-status">HTTP {ev.response_status}</span>
+                              <span className={`mono webhook-status ${httpToneClass(ev.response_status)}`}>
+                                HTTP {ev.response_status}
+                              </span>
                               {ev.signature_verified === true && (
-                                <span className="badge badge-success badge-dot">HMAC verified</span>
+                                <span className="status-ind status-ok">
+                                  <span className="status-sq" aria-hidden="true" />
+                                  HMAC verified
+                                </span>
                               )}
                               {ev.signature_verified === false && (
-                                <span className="badge badge-danger badge-dot">HMAC invalid</span>
+                                <span className="status-ind status-danger">
+                                  <span className="status-sq" aria-hidden="true" />
+                                  HMAC invalid
+                                </span>
                               )}
                             </div>
-                            <span className="mono stream-time">{formatTime(ev.received_at)}</span>
+                            <span className="cell-time">{formatTime(ev.received_at)}</span>
                           </div>
                           {ev.trace_id && (
                             <a
@@ -917,6 +1251,7 @@ export function App() {
                               target="_blank"
                               rel="noreferrer"
                               className="trace-link"
+                              style={{ marginTop: 4 }}
                             >
                               Jaeger trace {shortId(ev.trace_id)} <ExternalLink size={10} />
                             </a>
@@ -946,24 +1281,41 @@ export function App() {
           <aside className="drawer" onClick={(e) => e.stopPropagation()}>
             <div className="drawer-head">
               <div>
-                <p className="eyebrow">Delivery</p>
-                <h2 className="drawer-title">Delivery Inspection</h2>
+                <p className="eyebrow">Delivery Inspector</p>
+                <h2 className="drawer-title mono">{shortId(selectedDelivery.delivery.id)}</h2>
               </div>
-              <button
-                type="button"
-                aria-label="Close delivery inspection"
-                onClick={() => setSelectedDelivery(null)}
-                className="icon-btn"
-              >
-                <X size={15} />
-              </button>
+              <div className="drawer-actions">
+                {selectedDelivery.delivery.status === 'DLQ' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleReplay({ delivery_id: selectedDelivery.delivery.id, limit: 1 })
+                    }
+                    className="btn btn-danger btn-sm"
+                  >
+                    <Send size={11} /> Replay
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label="Close delivery inspection"
+                  onClick={() => setSelectedDelivery(null)}
+                  className="icon-btn"
+                >
+                  <X size={14} />
+                </button>
+              </div>
             </div>
             <div className="drawer-body">
               <dl className="kv">
                 <div>
                   <dt>Status</dt>
                   <dd>
-                    <StatusBadge status={selectedDelivery.delivery.status} />
+                    <StatusBadge
+                      status={selectedDelivery.delivery.status}
+                      attempt={selectedDelivery.delivery.attempt_count}
+                    />
+                    <span className="raw-enum">{selectedDelivery.delivery.status}</span>
                   </dd>
                 </div>
                 <div>
@@ -976,40 +1328,73 @@ export function App() {
                 </div>
                 <div>
                   <dt>Endpoint</dt>
-                  <dd className="cell-url" style={{ maxWidth: 300 }}>
+                  <dd title={selectedDelivery.delivery.endpoint_url}>
                     {selectedDelivery.delivery.endpoint_url}
                   </dd>
                 </div>
+                <div>
+                  <dt>Attempts</dt>
+                  <dd className="tabular">{selectedDelivery.delivery.attempt_count}</dd>
+                </div>
+                <div>
+                  <dt>Updated</dt>
+                  <dd className="tabular">{formatTime(selectedDelivery.delivery.updated_at)}</dd>
+                </div>
               </dl>
+
+              {selectedDelivery.delivery.last_error && (
+                <div>
+                  <h3 className="section-label">Last Error</h3>
+                  <div className="drawer-error-box">{selectedDelivery.delivery.last_error}</div>
+                </div>
+              )}
+
               <div>
-                <h3 className="section-label">Immutable Attempt Log</h3>
+                <h3 className="section-label">Attempt Waterfall ({selectedDelivery.attempts.length})</h3>
                 <ul className="attempt-list">
-                  {selectedDelivery.attempts.map((a) => (
-                    <li key={a.id} className="attempt-item">
-                      <div className="attempt-head">
-                        <span className="attempt-id">
-                          #{a.attempt_number} · {a.worker_id}
-                        </span>
-                        <StatusBadge status={a.outcome} />
-                      </div>
-                      <p className="attempt-meta">
-                        HTTP {a.http_status ?? '—'} · {a.latency_ms}ms · {formatTime(a.created_at)}
-                      </p>
-                      {a.response_snippet && (
-                        <pre className="response-snippet">{a.response_snippet}</pre>
-                      )}
-                      {a.trace_id && (
-                        <a
-                          href={traceURL(jaegerBase, a.trace_id)}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="trace-link"
-                        >
-                          Open trace {shortId(a.trace_id)} in Jaeger <ExternalLink size={10} />
-                        </a>
-                      )}
-                    </li>
-                  ))}
+                  {selectedDelivery.attempts.map((a) => {
+                    const pct = Math.min(100, Math.max(2, Math.round(((a.latency_ms || 0) / maxAttemptLatency) * 100)));
+                    return (
+                      <li key={a.id} className="attempt-item">
+                        <div className="attempt-head">
+                          <span className="attempt-id">
+                            #{a.attempt_number} · {a.worker_id}
+                          </span>
+                          <span>
+                            <StatusBadge status={a.outcome} />
+                            <span className="raw-enum">{a.outcome}</span>
+                          </span>
+                        </div>
+                        <div className="waterfall-row">
+                          <div className="waterfall-track" aria-hidden="true">
+                            <div
+                              className={waterfallBarClass(a.outcome, a.http_status)}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <span className="waterfall-ms">{a.latency_ms}ms</span>
+                        </div>
+                        <p className="attempt-meta">
+                          <span>
+                            HTTP {a.http_status ?? '—'} · {formatTime(a.created_at)}
+                          </span>
+                          {a.trace_id && (
+                            <a
+                              href={traceURL(jaegerBase, a.trace_id)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="trace-link"
+                            >
+                              trace {shortId(a.trace_id)} <ExternalLink size={10} />
+                            </a>
+                          )}
+                        </p>
+                        {a.response_snippet && (
+                          <pre className="response-snippet">{a.response_snippet}</pre>
+                        )}
+                      </li>
+                    );
+                  })}
                   {selectedDelivery.attempts.length === 0 && (
                     <li className="empty-state" style={{ padding: '14px 0' }}>
                       No attempts recorded yet.
@@ -1021,23 +1406,6 @@ export function App() {
           </aside>
         </div>
       )}
-    </div>
-  );
-}
-
-function Metric({
-  label,
-  value,
-  tone,
-}: {
-  label: string;
-  value: number;
-  tone?: 'warn' | 'danger';
-}) {
-  return (
-    <div className="metric">
-      <p className="metric-label">{label}</p>
-      <p className={`metric-value${tone ? ` is-${tone}` : ''}`}>{value}</p>
     </div>
   );
 }
