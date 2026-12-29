@@ -11,14 +11,16 @@ import (
 )
 
 type Querier interface {
-	ClaimUnpublishedOutbox(ctx context.Context, limit int32) ([]ClaimUnpublishedOutboxRow, error)
+	ClaimDeliveryForDispatch(ctx context.Context, arg ClaimDeliveryForDispatchParams) (Delivery, error)
+	ClaimUnpublishedOutbox(ctx context.Context, arg ClaimUnpublishedOutboxParams) ([]ClaimUnpublishedOutboxRow, error)
 	CountEndpointsByTenant(ctx context.Context, tenantID uuid.UUID) (int32, error)
 	CountUnpublishedOutbox(ctx context.Context) (int32, error)
+	CountUnpublishedOutboxByTenant(ctx context.Context, tenantID uuid.UUID) (int32, error)
 	CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (CreateAPIKeyRow, error)
 	CreateEndpoint(ctx context.Context, arg CreateEndpointParams) (CreateEndpointRow, error)
 	CreateTenant(ctx context.Context, arg CreateTenantParams) (Tenant, error)
 	DeliveryStats(ctx context.Context, tenantID uuid.NullUUID) (DeliveryStatsRow, error)
-	EnsureDelivery(ctx context.Context, arg EnsureDeliveryParams) (Delivery, error)
+	EnsureDelivery(ctx context.Context, arg EnsureDeliveryParams) (EnsureDeliveryRow, error)
 	GetActiveAPIKeyByHash(ctx context.Context, keyHash []byte) (GetActiveAPIKeyByHashRow, error)
 	GetDeliveryByID(ctx context.Context, arg GetDeliveryByIDParams) (GetDeliveryByIDRow, error)
 	GetDeliveryForUpdate(ctx context.Context, id uuid.UUID) (Delivery, error)
@@ -38,13 +40,17 @@ type Querier interface {
 	ListDeliveryAttempts(ctx context.Context, arg ListDeliveryAttemptsParams) ([]DeliveryAttempt, error)
 	ListEndpointsByTenant(ctx context.Context, tenantID uuid.UUID) ([]ListEndpointsByTenantRow, error)
 	ListTenants(ctx context.Context, limit int32) ([]Tenant, error)
-	MarkOutboxPublished(ctx context.Context, dollar_1 []uuid.UUID) error
+	MarkOutboxPublishFailed(ctx context.Context, arg MarkOutboxPublishFailedParams) (int64, error)
+	MarkOutboxPublished(ctx context.Context, arg MarkOutboxPublishedParams) (int64, error)
 	NextAttemptNumber(ctx context.Context, deliveryID uuid.UUID) (int32, error)
-	ResetDeliveryForReplay(ctx context.Context, dollar_1 []uuid.UUID) error
+	ReleaseDeliveryClaim(ctx context.Context, arg ReleaseDeliveryClaimParams) (int64, error)
+	ReleaseOutboxClaims(ctx context.Context, arg ReleaseOutboxClaimsParams) (int64, error)
+	ResetDeliveryForReplay(ctx context.Context, ids []uuid.UUID) (int64, error)
 	RevokeAPIKey(ctx context.Context, arg RevokeAPIKeyParams) (int64, error)
 	RotateEndpointSecret(ctx context.Context, arg RotateEndpointSecretParams) (RotateEndpointSecretRow, error)
 	SelectDLQForReplay(ctx context.Context, arg SelectDLQForReplayParams) ([]SelectDLQForReplayRow, error)
-	UpdateDeliveryState(ctx context.Context, arg UpdateDeliveryStateParams) (Delivery, error)
+	UpdateDeliveryState(ctx context.Context, arg UpdateDeliveryStateParams) (UpdateDeliveryStateRow, error)
+	UpdateDeliveryStateFenced(ctx context.Context, arg UpdateDeliveryStateFencedParams) (UpdateDeliveryStateFencedRow, error)
 	UpdateEndpoint(ctx context.Context, arg UpdateEndpointParams) (UpdateEndpointRow, error)
 }
 

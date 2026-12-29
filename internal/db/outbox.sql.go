@@ -14,15 +14,32 @@ import (
 )
 
 const claimUnpublishedOutbox = `-- name: ClaimUnpublishedOutbox :many
-SELECT o.id, o.event_id, o.tenant_id, o.event_type, o.target_endpoint_id, o.replay_job_id, o.created_at,
-       e.trace_context
-FROM outbox_records o
-JOIN events e ON e.id = o.event_id
-WHERE o.published_at IS NULL
-ORDER BY o.created_at ASC
-LIMIT $1
-FOR UPDATE OF o SKIP LOCKED
+WITH candidates AS (
+  SELECT o.id
+  FROM outbox_records o
+  WHERE o.published_at IS NULL
+    AND o.next_publish_at <= now()
+    AND (o.claimed_until IS NULL OR o.claimed_until <= now())
+  ORDER BY o.created_at ASC
+  LIMIT $1
+  FOR UPDATE OF o SKIP LOCKED
+)
+UPDATE outbox_records o
+SET claimed_at = now(),
+    claimed_until = now() + make_interval(secs => $2::double precision),
+    claim_token = $3::uuid
+FROM candidates c
+WHERE o.id = c.id
+RETURNING o.id, o.event_id, o.tenant_id, o.event_type, o.target_endpoint_id, o.replay_job_id,
+          o.created_at, o.publish_attempts,
+          (SELECT e.trace_context FROM events e WHERE e.id = o.event_id) AS trace_context
 `
+
+type ClaimUnpublishedOutboxParams struct {
+	Limit        int32
+	LeaseSeconds float64
+	ClaimToken   uuid.UUID
+}
 
 type ClaimUnpublishedOutboxRow struct {
 	ID               uuid.UUID
@@ -32,11 +49,12 @@ type ClaimUnpublishedOutboxRow struct {
 	TargetEndpointID uuid.NullUUID
 	ReplayJobID      uuid.NullUUID
 	CreatedAt        time.Time
+	PublishAttempts  int32
 	TraceContext     pgtype.Text
 }
 
-func (q *Queries) ClaimUnpublishedOutbox(ctx context.Context, limit int32) ([]ClaimUnpublishedOutboxRow, error) {
-	rows, err := q.db.Query(ctx, claimUnpublishedOutbox, limit)
+func (q *Queries) ClaimUnpublishedOutbox(ctx context.Context, arg ClaimUnpublishedOutboxParams) ([]ClaimUnpublishedOutboxRow, error) {
+	rows, err := q.db.Query(ctx, claimUnpublishedOutbox, arg.Limit, arg.LeaseSeconds, arg.ClaimToken)
 	if err != nil {
 		return nil, err
 	}
@@ -52,6 +70,7 @@ func (q *Queries) ClaimUnpublishedOutbox(ctx context.Context, limit int32) ([]Cl
 			&i.TargetEndpointID,
 			&i.ReplayJobID,
 			&i.CreatedAt,
+			&i.PublishAttempts,
 			&i.TraceContext,
 		); err != nil {
 			return nil, err
@@ -70,6 +89,19 @@ SELECT COUNT(*)::int FROM outbox_records WHERE published_at IS NULL
 
 func (q *Queries) CountUnpublishedOutbox(ctx context.Context) (int32, error) {
 	row := q.db.QueryRow(ctx, countUnpublishedOutbox)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const countUnpublishedOutboxByTenant = `-- name: CountUnpublishedOutboxByTenant :one
+SELECT COUNT(*)::int
+FROM outbox_records
+WHERE published_at IS NULL AND tenant_id = $1::uuid
+`
+
+func (q *Queries) CountUnpublishedOutboxByTenant(ctx context.Context, tenantID uuid.UUID) (int32, error) {
+	row := q.db.QueryRow(ctx, countUnpublishedOutboxByTenant, tenantID)
 	var column_1 int32
 	err := row.Scan(&column_1)
 	return column_1, err
@@ -124,13 +156,84 @@ func (q *Queries) InsertOutboxRecord(ctx context.Context, arg InsertOutboxRecord
 	return i, err
 }
 
-const markOutboxPublished = `-- name: MarkOutboxPublished :exec
+const markOutboxPublishFailed = `-- name: MarkOutboxPublishFailed :execrows
 UPDATE outbox_records
-SET published_at = now()
-WHERE id = ANY($1::uuid[])
+SET claimed_at = NULL,
+    claimed_until = NULL,
+    claim_token = NULL,
+    publish_attempts = publish_attempts + 1,
+    next_publish_at = now() + make_interval(secs => $1::double precision),
+    last_publish_error = $2
+WHERE id = $3
+  AND claim_token = $4::uuid
+  AND published_at IS NULL
 `
 
-func (q *Queries) MarkOutboxPublished(ctx context.Context, dollar_1 []uuid.UUID) error {
-	_, err := q.db.Exec(ctx, markOutboxPublished, dollar_1)
-	return err
+type MarkOutboxPublishFailedParams struct {
+	DelaySeconds float64
+	LastError    pgtype.Text
+	ID           uuid.UUID
+	ClaimToken   uuid.UUID
+}
+
+func (q *Queries) MarkOutboxPublishFailed(ctx context.Context, arg MarkOutboxPublishFailedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markOutboxPublishFailed,
+		arg.DelaySeconds,
+		arg.LastError,
+		arg.ID,
+		arg.ClaimToken,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const markOutboxPublished = `-- name: MarkOutboxPublished :execrows
+UPDATE outbox_records
+SET published_at = now(),
+    claimed_at = NULL,
+    claimed_until = NULL,
+    claim_token = NULL,
+    next_publish_at = now(),
+    last_publish_error = NULL
+WHERE id = ANY($1::uuid[])
+  AND claim_token = $2::uuid
+  AND published_at IS NULL
+`
+
+type MarkOutboxPublishedParams struct {
+	Ids        []uuid.UUID
+	ClaimToken uuid.UUID
+}
+
+func (q *Queries) MarkOutboxPublished(ctx context.Context, arg MarkOutboxPublishedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markOutboxPublished, arg.Ids, arg.ClaimToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const releaseOutboxClaims = `-- name: ReleaseOutboxClaims :execrows
+UPDATE outbox_records
+SET claimed_at = NULL,
+    claimed_until = NULL,
+    claim_token = NULL
+WHERE id = ANY($1::uuid[])
+  AND claim_token = $2::uuid
+  AND published_at IS NULL
+`
+
+type ReleaseOutboxClaimsParams struct {
+	Ids        []uuid.UUID
+	ClaimToken uuid.UUID
+}
+
+func (q *Queries) ReleaseOutboxClaims(ctx context.Context, arg ReleaseOutboxClaimsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseOutboxClaims, arg.Ids, arg.ClaimToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

@@ -13,6 +13,54 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const claimDeliveryForDispatch = `-- name: ClaimDeliveryForDispatch :one
+UPDATE deliveries
+SET claim_token = $1::uuid,
+    claimed_by = $2,
+    claimed_at = now(),
+    claimed_until = now() + make_interval(secs => $3::double precision)
+WHERE id = $4
+  AND status IN ('PENDING', 'RETRY_SCHEDULED')
+  AND (next_attempt_at IS NULL OR next_attempt_at <= now())
+  AND (claimed_until IS NULL OR claimed_until <= now())
+RETURNING id, event_id, endpoint_id, tenant_id, status, attempt_count, next_attempt_at, last_error, updated_at,
+          replay_epoch, claim_token, claimed_by, claimed_at, claimed_until
+`
+
+type ClaimDeliveryForDispatchParams struct {
+	ClaimToken   uuid.UUID
+	ClaimedBy    pgtype.Text
+	LeaseSeconds float64
+	ID           uuid.UUID
+}
+
+func (q *Queries) ClaimDeliveryForDispatch(ctx context.Context, arg ClaimDeliveryForDispatchParams) (Delivery, error) {
+	row := q.db.QueryRow(ctx, claimDeliveryForDispatch,
+		arg.ClaimToken,
+		arg.ClaimedBy,
+		arg.LeaseSeconds,
+		arg.ID,
+	)
+	var i Delivery
+	err := row.Scan(
+		&i.ID,
+		&i.EventID,
+		&i.EndpointID,
+		&i.TenantID,
+		&i.Status,
+		&i.AttemptCount,
+		&i.NextAttemptAt,
+		&i.LastError,
+		&i.UpdatedAt,
+		&i.ReplayEpoch,
+		&i.ClaimToken,
+		&i.ClaimedBy,
+		&i.ClaimedAt,
+		&i.ClaimedUntil,
+	)
+	return i, err
+}
+
 const deliveryStats = `-- name: DeliveryStats :one
 SELECT
   COUNT(*) FILTER (WHERE status = 'PENDING')::int AS pending,
@@ -57,14 +105,26 @@ type EnsureDeliveryParams struct {
 	TenantID   uuid.UUID
 }
 
-func (q *Queries) EnsureDelivery(ctx context.Context, arg EnsureDeliveryParams) (Delivery, error) {
+type EnsureDeliveryRow struct {
+	ID            uuid.UUID
+	EventID       uuid.UUID
+	EndpointID    uuid.UUID
+	TenantID      uuid.UUID
+	Status        string
+	AttemptCount  int32
+	NextAttemptAt *time.Time
+	LastError     pgtype.Text
+	UpdatedAt     time.Time
+}
+
+func (q *Queries) EnsureDelivery(ctx context.Context, arg EnsureDeliveryParams) (EnsureDeliveryRow, error) {
 	row := q.db.QueryRow(ctx, ensureDelivery,
 		arg.ID,
 		arg.EventID,
 		arg.EndpointID,
 		arg.TenantID,
 	)
-	var i Delivery
+	var i EnsureDeliveryRow
 	err := row.Scan(
 		&i.ID,
 		&i.EventID,
@@ -132,7 +192,8 @@ func (q *Queries) GetDeliveryByID(ctx context.Context, arg GetDeliveryByIDParams
 }
 
 const getDeliveryForUpdate = `-- name: GetDeliveryForUpdate :one
-SELECT id, event_id, endpoint_id, tenant_id, status, attempt_count, next_attempt_at, last_error, updated_at
+SELECT id, event_id, endpoint_id, tenant_id, status, attempt_count, next_attempt_at, last_error, updated_at,
+       replay_epoch, claim_token, claimed_by, claimed_at, claimed_until
 FROM deliveries
 WHERE id = $1
 FOR UPDATE
@@ -151,6 +212,11 @@ func (q *Queries) GetDeliveryForUpdate(ctx context.Context, id uuid.UUID) (Deliv
 		&i.NextAttemptAt,
 		&i.LastError,
 		&i.UpdatedAt,
+		&i.ReplayEpoch,
+		&i.ClaimToken,
+		&i.ClaimedBy,
+		&i.ClaimedAt,
+		&i.ClaimedUntil,
 	)
 	return i, err
 }
@@ -349,26 +415,63 @@ func (q *Queries) NextAttemptNumber(ctx context.Context, deliveryID uuid.UUID) (
 	return column_1, err
 }
 
-const resetDeliveryForReplay = `-- name: ResetDeliveryForReplay :exec
+const releaseDeliveryClaim = `-- name: ReleaseDeliveryClaim :execrows
+UPDATE deliveries
+SET claim_token = NULL,
+    claimed_by = NULL,
+    claimed_at = NULL,
+    claimed_until = NULL
+WHERE id = $1
+  AND replay_epoch = $2
+  AND claim_token = $3::uuid
+  AND status NOT IN ('DELIVERED', 'DLQ')
+`
+
+type ReleaseDeliveryClaimParams struct {
+	ID          uuid.UUID
+	ReplayEpoch int32
+	ClaimToken  uuid.UUID
+}
+
+func (q *Queries) ReleaseDeliveryClaim(ctx context.Context, arg ReleaseDeliveryClaimParams) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseDeliveryClaim, arg.ID, arg.ReplayEpoch, arg.ClaimToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const resetDeliveryForReplay = `-- name: ResetDeliveryForReplay :execrows
 UPDATE deliveries
 SET status = 'PENDING',
     attempt_count = 0,
     next_attempt_at = NULL,
     last_error = NULL,
+    replay_epoch = replay_epoch + 1,
+    claim_token = NULL,
+    claimed_by = NULL,
+    claimed_at = NULL,
+    claimed_until = NULL,
     updated_at = now()
 WHERE id = ANY($1::uuid[])
+  AND status = 'DLQ'
 `
 
-func (q *Queries) ResetDeliveryForReplay(ctx context.Context, dollar_1 []uuid.UUID) error {
-	_, err := q.db.Exec(ctx, resetDeliveryForReplay, dollar_1)
-	return err
+func (q *Queries) ResetDeliveryForReplay(ctx context.Context, ids []uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, resetDeliveryForReplay, ids)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const selectDLQForReplay = `-- name: SelectDLQForReplay :many
 SELECT d.id, d.event_id, d.endpoint_id, d.tenant_id, e.event_type
 FROM deliveries d
-JOIN events e ON e.id = d.event_id
+JOIN events e ON e.id = d.event_id AND e.tenant_id = d.tenant_id
+JOIN endpoints ep ON ep.id = d.endpoint_id AND ep.tenant_id = d.tenant_id
 WHERE d.status = 'DLQ'
+  AND ep.status = 'ACTIVE'
   AND ($2::uuid IS NULL OR d.tenant_id = $2)
   AND ($3::uuid IS NULL OR d.id = $3)
   AND ($4::uuid IS NULL OR d.endpoint_id = $4)
@@ -451,7 +554,19 @@ type UpdateDeliveryStateParams struct {
 	LastError     pgtype.Text
 }
 
-func (q *Queries) UpdateDeliveryState(ctx context.Context, arg UpdateDeliveryStateParams) (Delivery, error) {
+type UpdateDeliveryStateRow struct {
+	ID            uuid.UUID
+	EventID       uuid.UUID
+	EndpointID    uuid.UUID
+	TenantID      uuid.UUID
+	Status        string
+	AttemptCount  int32
+	NextAttemptAt *time.Time
+	LastError     pgtype.Text
+	UpdatedAt     time.Time
+}
+
+func (q *Queries) UpdateDeliveryState(ctx context.Context, arg UpdateDeliveryStateParams) (UpdateDeliveryStateRow, error) {
 	row := q.db.QueryRow(ctx, updateDeliveryState,
 		arg.ID,
 		arg.Status,
@@ -459,7 +574,74 @@ func (q *Queries) UpdateDeliveryState(ctx context.Context, arg UpdateDeliverySta
 		arg.NextAttemptAt,
 		arg.LastError,
 	)
-	var i Delivery
+	var i UpdateDeliveryStateRow
+	err := row.Scan(
+		&i.ID,
+		&i.EventID,
+		&i.EndpointID,
+		&i.TenantID,
+		&i.Status,
+		&i.AttemptCount,
+		&i.NextAttemptAt,
+		&i.LastError,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const updateDeliveryStateFenced = `-- name: UpdateDeliveryStateFenced :one
+UPDATE deliveries
+SET status = $1,
+    attempt_count = $2,
+    next_attempt_at = $3,
+    last_error = $4,
+    claim_token = NULL,
+    claimed_by = NULL,
+    claimed_at = NULL,
+    claimed_until = NULL,
+    updated_at = now()
+WHERE id = $5
+  AND replay_epoch = $6
+  AND claim_token = $7::uuid
+  AND claimed_until IS NOT NULL
+  AND claimed_until > now()
+  AND status NOT IN ('DELIVERED', 'DLQ')
+RETURNING id, event_id, endpoint_id, tenant_id, status, attempt_count, next_attempt_at, last_error, updated_at
+`
+
+type UpdateDeliveryStateFencedParams struct {
+	Status        string
+	AttemptCount  int32
+	NextAttemptAt *time.Time
+	LastError     pgtype.Text
+	ID            uuid.UUID
+	ReplayEpoch   int32
+	ClaimToken    uuid.UUID
+}
+
+type UpdateDeliveryStateFencedRow struct {
+	ID            uuid.UUID
+	EventID       uuid.UUID
+	EndpointID    uuid.UUID
+	TenantID      uuid.UUID
+	Status        string
+	AttemptCount  int32
+	NextAttemptAt *time.Time
+	LastError     pgtype.Text
+	UpdatedAt     time.Time
+}
+
+func (q *Queries) UpdateDeliveryStateFenced(ctx context.Context, arg UpdateDeliveryStateFencedParams) (UpdateDeliveryStateFencedRow, error) {
+	row := q.db.QueryRow(ctx, updateDeliveryStateFenced,
+		arg.Status,
+		arg.AttemptCount,
+		arg.NextAttemptAt,
+		arg.LastError,
+		arg.ID,
+		arg.ReplayEpoch,
+		arg.ClaimToken,
+	)
+	var i UpdateDeliveryStateFencedRow
 	err := row.Scan(
 		&i.ID,
 		&i.EventID,

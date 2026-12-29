@@ -31,6 +31,11 @@ type Delivery struct {
 	NextAttemptAt *time.Time
 	LastError     pgtype.Text
 	UpdatedAt     time.Time
+	ReplayEpoch   int32
+	ClaimToken    uuid.NullUUID
+	ClaimedBy     pgtype.Text
+	ClaimedAt     *time.Time
+	ClaimedUntil  *time.Time
 }
 
 type DeliveryAttempt struct {
@@ -80,6 +85,12 @@ type OutboxRecord struct {
 	PublishedAt      *time.Time
 	TargetEndpointID uuid.NullUUID
 	ReplayJobID      uuid.NullUUID
+	ClaimedAt        *time.Time
+	ClaimedUntil     *time.Time
+	ClaimToken       uuid.NullUUID
+	PublishAttempts  int32
+	NextPublishAt    time.Time
+	LastPublishError pgtype.Text
 }
 
 type Tenant struct {
